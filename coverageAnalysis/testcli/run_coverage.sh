@@ -1,0 +1,941 @@
+#!/bin/bash 
+set -uo pipefail
+
+# ========= Config =========
+SRC_DIR="$1"
+DRIVER_SRC="$2"
+DRIVER_BIN="$SRC_DIR/cov_synthesized_driver"
+OUTPUT_DIR="$SRC_DIR/coverage_output"
+RUN_ID="${RUN_ID:-$(date +%s)_$$}"
+SUBDIR_BASE_NAME="seeds"
+SUBDIR_NAME="${SUBDIR_BASE_NAME}_${RUN_ID}"
+
+# ========= Per-seed timeout (seconds) =========
+TIMEOUT_SEC="${TIMEOUT_SEC:-60}"
+# ========= Timeout ratio threshold (percent; abandon driver if exceeded) =========
+TIMEOUT_PERCENTAGE_THRESHOLD="${TIMEOUT_PERCENTAGE_THRESHOLD:-30}"
+
+if command -v timeout >/dev/null 2>&1; then
+  USE_TIMEOUT=1
+  echo "⏱️  Per-seed timeout: ${TIMEOUT_SEC}s (using GNU timeout)"
+  echo "⚠️  Timeout ratio threshold: ${TIMEOUT_PERCENTAGE_THRESHOLD}% (exceeding this abandons the driver)"
+else
+  USE_TIMEOUT=0
+  echo "⚠️  'timeout' not found; timeouts disabled (install coreutils or add busybox timeout)"
+fi
+
+# ========= tmpfs configuration and checks =========
+TMPFS_PROFRAW_DIR="${TMPFS_PROFRAW_DIR:-/dev/shm}"
+FORCE_DISK="${FORCE_DISK:-0}"
+TMPFS_LOW_THRESHOLD_MB="${TMPFS_LOW_THRESHOLD_MB:-2048}"
+USE_TMPFS=0
+HAS_USED_TMPFS=0  # Whether tmpfs was used
+VALID_SEED_SUBDIRS=()
+DISK_SUBDIR=""    # Disk dir used after fallback
+
+# Use a temp file for valid dir list (instead of exporting arrays)
+VALID_DIRS_FILE="/tmp/valid_seed_dirs_$$.txt"
+# Initialize empty file
+: > "$VALID_DIRS_FILE"
+
+if [ "${FORCE_DISK}" -eq 1 ]; then
+    echo "ℹ️  FORCE_DISK=1; forcing regular disk"
+else
+    # Check tmpfs availability: exists → mountpoint → findmnt type → space → write permission
+    if [ -d "$TMPFS_PROFRAW_DIR" ]; then
+        # Check mountpoint
+        if command -v mountpoint >/dev/null 2>&1; then
+            if mountpoint -q "$TMPFS_PROFRAW_DIR" 2>/dev/null; then
+                # Check filesystem type
+                if command -v findmnt >/dev/null 2>&1; then
+                    FS_TYPE=$(findmnt -n -o FSTYPE "$TMPFS_PROFRAW_DIR" 2>/dev/null)
+                    if [ "$FS_TYPE" = "tmpfs" ]; then
+                        # Check free space (at least 8GB)
+                        AVAILABLE_MB=$(df -m "$TMPFS_PROFRAW_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+                        if [ -n "$AVAILABLE_MB" ] && [ "$AVAILABLE_MB" -ge 8192 ]; then
+                            # Check write permission
+                            if [ -w "$TMPFS_PROFRAW_DIR" ]; then
+                                USE_TMPFS=1
+                                echo "✅ tmpfs enabled: $TMPFS_PROFRAW_DIR (available: ${AVAILABLE_MB}MB)"
+                            else
+                                echo "⚠️  tmpfs dir not writable; using regular disk"
+                            fi
+                        else
+                            echo "⚠️  tmpfs free space <8GB; using regular disk"
+                        fi
+                    else
+                        echo "⚠️  $TMPFS_PROFRAW_DIR is not tmpfs (type: $FS_TYPE); using regular disk"
+                    fi
+                else
+                    echo "⚠️  findmnt not found; cannot check filesystem type; using regular disk"
+                fi
+            else
+                echo "⚠️  $TMPFS_PROFRAW_DIR is not mounted as tmpfs; using regular disk"
+            fi
+        else
+            echo "⚠️  mountpoint not found; cannot check mountpoint; using regular disk"
+        fi
+    else
+        echo "⚠️  tmpfs dir does not exist: $TMPFS_PROFRAW_DIR; using regular disk"
+    fi
+fi
+
+# ========= Read config.toml =========
+CONFIG_FILE="config.toml"
+if [ ! -f "$CONFIG_FILE" ]; then
+    echo "❌ Config file not found: $CONFIG_FILE"
+    exit 1
+fi
+
+echo "📖 Reading config file..."
+
+# Prefer seed_test if present; otherwise seed_path
+SEED_PATH=$(python3 - <<'PYCODE'
+import tomllib
+import os
+with open("config.toml", "rb") as f:
+    cfg = tomllib.load(f)
+next_round = cfg.get("next_round", {})
+# Prefer seed_test
+seed_test = next_round.get("seed_test", "")
+seed_path = next_round.get("seed_path", "")
+
+# Check whether seed_test exists and is non-empty
+if seed_test and os.path.isdir(seed_test) and os.listdir(seed_test):
+    print(seed_test)
+else:
+    print(seed_path)
+PYCODE
+)
+
+if [ -z "$SEED_PATH" ]; then
+    echo "❌ No valid seed path found in config.toml"
+    exit 1
+fi
+
+if [ ! -d "$SEED_PATH" ]; then
+    echo "❌ Seed directory does not exist: $SEED_PATH"
+    exit 1
+fi
+
+# Show which seed path is in use
+if [[ "$SEED_PATH" == *"seed_test"* ]]; then
+    echo "ℹ️ Using test seed path (seed_test): $SEED_PATH"
+else
+    echo "ℹ️ Using standard seed path (seed_path): $SEED_PATH"
+fi
+
+
+# ========= Derive build script path from seed_path =========
+PROJECT_BASE=$(echo "$SEED_PATH" | sed -E 's|(.*)/[^/]+$|\1|')
+BUILD_SCRIPT="$PROJECT_BASE/latest/out/fuzz_driver/build_additional_synthesized_driver.sh"
+
+if [ ! -f "$BUILD_SCRIPT" ]; then
+    echo "❌ Build script not found: $BUILD_SCRIPT"
+    exit 1
+fi
+
+echo "✅ Found build script: $BUILD_SCRIPT"
+
+# ========= Extract cov compile command from build script =========
+echo "🔍 Parsing compile command..."
+
+# Extract cov compile command line
+COV_COMPILE_LINE=$(grep -A 1 "^# cov$" "$BUILD_SCRIPT" | tail -n 1)
+
+if [ -z "$COV_COMPILE_LINE" ]; then
+    echo "❌ Failed to extract cov compile command from build script"
+    exit 1
+fi
+
+# Extract workspace prefix before database in seed_path (e.g., /root/cov_fuzz)
+WORKSPACE_PREFIX=$(echo "$SEED_PATH" | grep -oP '^.*(?=/database)')
+
+if [ -z "$WORKSPACE_PREFIX" ]; then
+    echo "⚠️  Warning: could not derive workspace prefix from seed_path; using default /root/cov_fuzz"
+    WORKSPACE_PREFIX="/root/cov_fuzz"
+fi
+
+echo "ℹ️  Workspace prefix: $WORKSPACE_PREFIX"
+
+# Use Python to parse the compile command, replace source/output paths, and normalize relative paths
+read -r CXX COMPILE_PARAMS < <(python3 - "$COV_COMPILE_LINE" "$DRIVER_SRC" "$DRIVER_BIN" "$WORKSPACE_PREFIX" <<'PYCODE'
+import sys
+import shlex
+import os
+
+compile_line = sys.argv[1]
+driver_src = sys.argv[2]
+driver_bin = sys.argv[3]
+workspace_prefix = sys.argv[4]
+
+# Split command line
+parts = shlex.split(compile_line)
+
+# Extract compiler (first arg)
+compiler = parts[0]
+new_parts = []
+
+def normalize_path(path_str):
+    """Convert relative paths to absolute paths."""
+    # If already absolute (starts with workspace_prefix), return as-is
+    if path_str.startswith(workspace_prefix):
+        return path_str
+    
+    # If starts with /root/cov_fuzz (same as workspace_prefix), return as-is
+    if path_str.startswith('/'):
+        # Check common absolute path prefixes
+        if path_str.startswith(('/usr/', '/lib/', '/opt/', '/etc/')):
+            return path_str
+        # Other absolute paths may need normalization
+        if not path_str.startswith(workspace_prefix):
+            # Assume project-related path; keep as-is
+            return path_str
+        return path_str
+    
+    # Relative paths need workspace_prefix
+    # Handle database/ prefix
+    if path_str.startswith('database/'):
+        return os.path.join(workspace_prefix, path_str)
+    
+    # Handle other relative paths
+    return os.path.join(workspace_prefix, path_str)
+
+i = 1
+while i < len(parts):
+    part = parts[i]
+    
+    # Skip original source path (synthesized/*.c or *.cpp)
+    if 'synthesized' in part and (part.endswith('.c') or part.endswith('.cpp') or part.endswith('.cc')):
+        new_parts.append(driver_src)
+        i += 1
+        continue
+    
+    # Replace output path
+    if part == '-o' and i + 1 < len(parts):
+        new_parts.append('-o')
+        new_parts.append(driver_bin)
+        i += 2
+        continue
+    
+    # Handle -I (include) paths
+    if part.startswith('-I'):
+        if len(part) > 2:  # -I/path/to/include
+            include_path = part[2:]
+            normalized = normalize_path(include_path)
+            new_parts.append(f'-I{normalized}')
+        else:  # -I /path/to/include (next arg is path)
+            new_parts.append(part)
+            if i + 1 < len(parts):
+                i += 1
+                include_path = parts[i]
+                normalized = normalize_path(include_path)
+                new_parts.append(normalized)
+        i += 1
+        continue
+    
+    # Handle -L (library) paths
+    if part.startswith('-L'):
+        if len(part) > 2:  # -L/path/to/lib
+            lib_path = part[2:]
+            normalized = normalize_path(lib_path)
+            new_parts.append(f'-L{normalized}')
+        else:  # -L /path/to/lib
+            new_parts.append(part)
+            if i + 1 < len(parts):
+                i += 1
+                lib_path = parts[i]
+                normalized = normalize_path(lib_path)
+                new_parts.append(normalized)
+        i += 1
+        continue
+    
+    # Handle library file paths (.a, .so)
+    if part.endswith(('.a', '.so')) or '.so.' in part:
+        normalized = normalize_path(part)
+        new_parts.append(normalized)
+        i += 1
+        continue
+    
+    # Pass through other args
+    new_parts.append(part)
+    i += 1
+
+# Output: compiler parameter list
+params_str = ' '.join(shlex.quote(p) for p in new_parts)
+print(f"{compiler} {params_str}")
+PYCODE
+)
+
+if [ -z "$CXX" ] || [ -z "$COMPILE_PARAMS" ]; then
+    echo "❌ Failed to parse compile parameters"
+    exit 1
+fi
+
+echo "✅ Compiler: $CXX"
+echo "✅ Compile parameters extracted and normalized"
+
+# ========= Collect seed files =========
+SEED_COUNT=$(find "$SEED_PATH" -maxdepth 1 -type f -size +0c | wc -l)
+
+if [ "$SEED_COUNT" -eq 0 ]; then
+    echo "❌ No valid seed files found under $SEED_PATH"
+    exit 1
+fi
+
+echo "ℹ️ Found $SEED_COUNT seed files"
+
+SEED_DIRS=("$SEED_PATH")
+
+# Dry Run config
+DRY_RUN_SEED_COUNT="${DRY_RUN_SEED_COUNT:-10}"
+DRY_RUN_ASAN_OPTIONS="${DRY_RUN_ASAN_OPTIONS:-abort_on_error=1:detect_stack_use_after_return=1:alloc_dealloc_mismatch=1:symbolize=1}"
+DRY_RUN_SANITIZER_PATTERN="${DRY_RUN_SANITIZER_PATTERN:-AddressSanitizer|UndefinedBehaviorSanitizer|UBSan|heap-buffer-overflow|heap-use-after-free|stack-buffer-overflow|use-after-free|global-buffer-overflow}"
+DRY_RUN_UBSAN_PATTERN="${DRY_RUN_UBSAN_PATTERN:-UndefinedBehaviorSanitizer|UBSan}"
+DRY_RUN_TIMEOUT_SEC="${DRY_RUN_TIMEOUT_SEC:-120}"
+
+emit_sanitizer_payload_and_exit() {
+    local seed_path="$1"
+    local log_path="$2"
+    local exit_code="$3"
+    local raw_type="$4"
+    local sanitizer_type="${raw_type,,}"
+    local payload
+    payload=$(python3 - <<'PYCODE' "$log_path" "$seed_path" "$exit_code" "$sanitizer_type"
+import json
+import sys
+from pathlib import Path
+
+log_path, seed_path, exit_code, sanitizer_type = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+try:
+    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+except OSError:
+    lines = ["<failed to read ASan log>\n"]
+
+max_tail = 120
+if len(lines) > max_tail * 2:
+    trimmed = lines[:max_tail] + ["\n...<asan log truncated>...\n"] + lines[-max_tail:]
+else:
+    trimmed = lines
+
+payload = {
+    "type": sanitizer_type,
+    "stage": "runtime",
+    "prompt_hint": "runtime_sanitizer",
+    "seed": seed_path,
+    "exit_code": exit_code,
+    "log": "".join(trimmed)
+}
+print(json.dumps(payload, ensure_ascii=False))
+PYCODE
+)
+    echo "__ASAN_RUNTIME_ERROR_BEGIN__"
+    echo "$payload"
+    echo "__ASAN_RUNTIME_ERROR_END__"
+    rm -f "$log_path"
+    exit 3
+}
+
+run_single_dry_seed() {
+    local seed_path="$1"
+    local log_file
+    log_file=$(mktemp)
+    echo "   ↪️  Dry Run seed: $seed_path"
+    if [ "$USE_TIMEOUT" -eq 1 ]; then
+        LLVM_PROFILE_FILE="/dev/null" ASAN_OPTIONS="$DRY_RUN_ASAN_OPTIONS" \
+            timeout --kill-after=2s "${DRY_RUN_TIMEOUT_SEC}s" "$DRIVER_BIN" "$seed_path" >"$log_file" 2>&1
+    else
+        LLVM_PROFILE_FILE="/dev/null" ASAN_OPTIONS="$DRY_RUN_ASAN_OPTIONS" \
+            "$DRIVER_BIN" "$seed_path" >"$log_file" 2>&1
+    fi
+    local rc=$?
+    if [ "$USE_TIMEOUT" -eq 1 ] && [ $rc -eq 124 ]; then
+        echo "❌ Dry Run timeout: seed $seed_path exceeded ${DRY_RUN_TIMEOUT_SEC}s"
+        if [ -s "$log_file" ]; then
+            echo "   Dry Run output (last 40 lines):"
+            tail -n 40 "$log_file"
+        fi
+        rm -f "$log_file"
+        exit 4
+    fi
+    if grep -Eq "$DRY_RUN_SANITIZER_PATTERN" "$log_file"; then
+        local sanitizer_type="asan"
+        if grep -Eq "$DRY_RUN_UBSAN_PATTERN" "$log_file"; then
+            sanitizer_type="ubsan"
+            echo "❌ Dry Run triggered UBSan: $seed_path"
+        else
+            echo "❌ Dry Run triggered ASan: $seed_path"
+        fi
+        emit_sanitizer_payload_and_exit "$seed_path" "$log_file" "$rc" "$sanitizer_type"
+    fi
+    if [ $rc -ne 0 ]; then
+        echo "⚠️ Dry Run warning: seed $seed_path exited non-zero (code $rc) but no ASan detected"
+        if [ -s "$log_file" ]; then
+            echo "   Dry Run output (last 40 lines):"
+            tail -n 40 "$log_file"
+        fi
+        rm -f "$log_file"
+        return 0
+    fi
+    rm -f "$log_file"
+}
+
+perform_dry_run() {
+    local available=${#all_seeds[@]}
+    if [ "$available" -eq 0 ]; then
+        echo "❌ No seeds found for Dry Run"
+        exit 1
+    fi
+    local desired="$DRY_RUN_SEED_COUNT"
+    if [ "$desired" -le 0 ]; then
+        echo "ℹ️ Dry Run disabled (DRY_RUN_SEED_COUNT=$desired)"
+        return
+    fi
+    if [ "$desired" -gt "$available" ]; then
+        desired="$available"
+    fi
+    local -a selected_seeds=()
+    if command -v shuf >/dev/null 2>&1; then
+        mapfile -t selected_seeds < <(printf '%s\n' "${all_seeds[@]}" | shuf | head -n "$desired")
+    else
+        selected_seeds=("${all_seeds[@]:0:desired}")
+    fi
+    echo -e "\n🚦 Dry Run phase: randomly selecting ${#selected_seeds[@]} / $available seeds for ASan pre-check"
+    if [ "$USE_TIMEOUT" -eq 1 ]; then
+        echo "   ⏱️ Dry Run per-seed max runtime ${DRY_RUN_TIMEOUT_SEC}s"
+    else
+        echo "   ⚠️ Dry Run timeout disabled (missing timeout command)"
+    fi
+    for seed in "${selected_seeds[@]}"; do
+        run_single_dry_seed "$seed"
+    done
+    echo "✅ Dry Run complete; no ASan crashes detected"
+}
+
+# ========= Helpers =========
+cleanup_temp_files() {
+    local exit_code=$?
+
+    if [ $exit_code -eq 0 ]; then
+        echo -e "\n🧹 Cleaning temporary files..."
+    else
+        echo -e "\n⚠️  Abnormal exit (code: $exit_code); cleaning up..."
+    fi
+
+    # Collect all dirs to clean
+    local target_dirs=("$OUTPUT_DIR" "${VALID_SEED_SUBDIRS[@]}")
+
+    # Clean invalid files in target dirs
+    for dir in "${target_dirs[@]}"; do
+        if [ -d "$dir" ]; then
+            find "$dir" -type f \( -name "*.profdata" -o -name "*.profraw" \) -size 0c -delete 2>/dev/null || true
+            find "$dir" -type f -name "part_*.profdata" -delete 2>/dev/null || true
+        fi
+    done
+
+    # Clean tmpfs temp dir (based on whether tmpfs was used, not current USE_TMPFS)
+    if [ "$HAS_USED_TMPFS" -eq 1 ] && [ -d "$TMPFS_PROFRAW_DIR/$SUBDIR_NAME" ]; then
+        echo "   🧹 Cleaning tmpfs temp dir $TMPFS_PROFRAW_DIR/$SUBDIR_NAME ..."
+        rm -rf "$TMPFS_PROFRAW_DIR/$SUBDIR_NAME" 2>/dev/null || true
+        FREED_MB=$(df -m "$TMPFS_PROFRAW_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+        if [ -n "$FREED_MB" ]; then
+            echo "   ✅ tmpfs freed; available now: ${FREED_MB}MB"
+        fi
+    fi
+
+    # Clean temp file list
+    rm -f "$VALID_DIRS_FILE" 2>/dev/null || true
+
+    echo "✅ Cleanup complete"
+}
+
+trap cleanup_temp_files EXIT
+
+echo -e "\n=== Starting coverage workflow ===\n"
+
+# -------------------------- Step 1: Compile driver --------------------------
+echo "🚀 Step 1: Compile fuzz driver..."
+[ -f "$DRIVER_BIN" ] && rm -f "$DRIVER_BIN"
+
+compile_output=$(eval "$CXX $COMPILE_PARAMS" 2>&1)
+rc=$?
+echo "$compile_output"
+
+if [ $rc -ne 0 ] || [ ! -x "$DRIVER_BIN" ]; then
+    echo "❌ Step 1 failed: driver compile error"
+    echo "   Compile command: $CXX $COMPILE_PARAMS"
+    exit 1
+fi
+echo "✅ Step 1 complete: driver built → $DRIVER_BIN"
+
+# -------------------------- Step 2: Initialize directories --------------------------
+echo -e "\n🚀 Step 2: Initialize output directories..."
+# Safely remove files under OUTPUT_DIR (handle spaces)
+if [[ -n "$OUTPUT_DIR" && -d "$OUTPUT_DIR" && "$OUTPUT_DIR" = */coverage_output ]]; then
+  # Use find+print0 to handle spaces
+  find "$OUTPUT_DIR" -mindepth 1 -maxdepth 1 -print0 | xargs -0 rm -rf -- 2>/dev/null || true
+fi
+mkdir -p "$OUTPUT_DIR"
+echo "   ℹ️ Root dir → $OUTPUT_DIR"
+
+# Choose root dir based on USE_TMPFS
+if [ "$USE_TMPFS" -eq 1 ]; then
+    # For tmpfs, clean old files first
+    if [ -d "$TMPFS_PROFRAW_DIR/$SUBDIR_NAME" ]; then
+        rm -rf "$TMPFS_PROFRAW_DIR/$SUBDIR_NAME"
+    fi
+    mkdir -p "$TMPFS_PROFRAW_DIR/$SUBDIR_NAME"
+    SEED_SUBDIR="$TMPFS_PROFRAW_DIR/$SUBDIR_NAME"
+    HAS_USED_TMPFS=1  # Mark tmpfs used
+    echo "   ✅ Created tmpfs output subdir → $SEED_SUBDIR (memory accelerated)"
+else
+    SEED_SUBDIR="$OUTPUT_DIR/$SUBDIR_NAME"
+    mkdir -p "$SEED_SUBDIR"
+    echo "   ✅ Created output subdir → $SEED_SUBDIR (regular disk)"
+fi
+
+# Maintain VALID_SEED_SUBDIRS (also update file list)
+VALID_SEED_SUBDIRS=("$SEED_SUBDIR")
+echo "$SEED_SUBDIR" > "$VALID_DIRS_FILE"
+echo "✅ Step 2 complete: output dirs initialized"
+
+# -------------------------- Step 3: Run seeds in parallel batches --------------------------
+echo -e "\n🚀 Step 3: Run all seeds in parallel batches..."
+total_seed_count=0
+total_timeout_count=0
+total_processed=0
+total_failed_seed_count=0
+
+MAX_JOBS="${MAX_JOBS:-4}"
+# Validate and clamp
+if ! [[ "$MAX_JOBS" =~ ^[0-9]+$ ]]; then MAX_JOBS=1; fi
+[ "$MAX_JOBS" -lt 1 ] && MAX_JOBS=1
+echo "   ℹ️ Parallel jobs: $MAX_JOBS (CPU cores: $(nproc); override with MAX_JOBS env)"
+
+is_tmpfs_space_low() {
+    if [ "$USE_TMPFS" -ne 1 ] || [ ! -d "$TMPFS_PROFRAW_DIR" ]; then
+        return 1
+    fi
+    local available_mb
+    available_mb=$(df -m "$TMPFS_PROFRAW_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+    if [ -n "$available_mb" ] && [ "$available_mb" -lt "$TMPFS_LOW_THRESHOLD_MB" ]; then
+        return 0
+    fi
+    return 1
+}
+
+
+ensure_profraw_dir() {
+    local force_downgrade="${1:-0}"
+
+    # Check tmpfs space or force fallback
+    if [ "$USE_TMPFS" -eq 1 ] && [ -d "$TMPFS_PROFRAW_DIR" ]; then
+        local should_downgrade=0
+
+        if [ "$force_downgrade" -eq 1 ]; then
+            should_downgrade=1
+        elif is_tmpfs_space_low; then
+            should_downgrade=1
+        fi
+
+        if [ "$should_downgrade" -eq 1 ]; then
+            if [ "$force_downgrade" -eq 1 ]; then
+                echo "   ⚠️  Batch failed; falling back to regular disk..."
+            else
+                echo "   ⚠️  tmpfs space low (<${TMPFS_LOW_THRESHOLD_MB}MB); falling back to regular disk..."
+            fi
+
+            USE_TMPFS=0
+            DISK_SUBDIR="$OUTPUT_DIR/$SUBDIR_NAME"
+            mkdir -p "$DISK_SUBDIR"
+
+            # Append disk dir to VALID_SEED_SUBDIRS (keep existing tmpfs dirs)
+            local already_added=0
+            for existing_dir in "${VALID_SEED_SUBDIRS[@]}"; do
+                if [ "$existing_dir" = "$DISK_SUBDIR" ]; then
+                    already_added=1
+                    break
+                fi
+            done
+            if [ "$already_added" -eq 0 ]; then
+                VALID_SEED_SUBDIRS+=("$DISK_SUBDIR")
+                # Also update file list
+                echo "$DISK_SUBDIR" >> "$VALID_DIRS_FILE"
+            fi
+            SEED_SUBDIR="$DISK_SUBDIR"
+
+            # Stop exporting arrays (use file); only export needed scalars
+            export USE_TMPFS SEED_SUBDIR DISK_SUBDIR
+        fi
+    fi
+}
+
+run_seed_file() {
+    local seed_file="$1"
+    local subdir_name="$2"
+    local seed_subdir="$3"
+
+    [ ! -f "$seed_file" ] || [ ! -s "$seed_file" ] && return
+
+    local seed_basename
+    seed_basename=$(basename "$seed_file" | sed 's/[[:space:]]/_/g')
+    local profraw_path="$seed_subdir/${subdir_name}_${seed_basename}.profraw"
+
+    local rc=0
+    if [ "${USE_TIMEOUT}" -eq 1 ]; then
+        timeout --kill-after=2s "${TIMEOUT_SEC}s" \
+          env LLVM_PROFILE_FILE="$profraw_path" "$DRIVER_BIN" "$seed_file" >/dev/null 2>&1
+        rc=$?
+        if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+            [ -f "$profraw_path" ] && [ ! -s "$profraw_path" ] && rm -f "$profraw_path"
+            echo "TIMEOUT"  # Emit timeout marker
+            return
+        fi
+    else
+        LLVM_PROFILE_FILE="$profraw_path" "$DRIVER_BIN" "$seed_file" >/dev/null 2>&1
+        rc=$?
+    fi
+
+    if [ $rc -ne 0 ]; then
+        [ -f "$profraw_path" ] && [ ! -s "$profraw_path" ] && rm -f "$profraw_path"
+        return
+    fi
+
+    if [ -f "$profraw_path" ] && [ -s "$profraw_path" ]; then
+        echo "$profraw_path"
+    else
+        [ -f "$profraw_path" ] && rm -f "$profraw_path"
+    fi
+}
+
+export -f run_seed_file
+export DRIVER_BIN USE_TIMEOUT TIMEOUT_SEC USE_TMPFS TMPFS_PROFRAW_DIR HAS_USED_TMPFS
+
+echo -e "\n   📂 Processing seed dir: $SEED_PATH"
+echo "   📌 Output to: $SEED_SUBDIR"
+
+# Collect all seed files
+mapfile -t all_seeds < <(find "$SEED_PATH" -maxdepth 1 -type f -size +0c)
+total_seeds=${#all_seeds[@]}
+
+if [ $total_seeds -eq 0 ]; then
+    echo -e "\n❌ Step 3 failed: no valid seed files found"
+    exit 1
+fi
+
+# -------------------------- Dry Run: seed pre-run --------------------------
+perform_dry_run
+
+# ========= Compute BATCH_SIZE dynamically (10% of total seeds, ceil, min 1) =========
+BATCH_SIZE=$(( (total_seeds + 9) / 10 ))
+[ "$BATCH_SIZE" -lt 1 ] && BATCH_SIZE=1
+
+echo "   ℹ️ Total seeds: $total_seeds"
+echo "   ℹ️ Batch size: $BATCH_SIZE seeds/batch (dynamic: 10% of total)"
+
+# — Step 3 wall-clock timeout (seconds); overridable by env var
+STEP3_WALL_TIMEOUT="${STEP3_WALL_TIMEOUT:-2000}"
+step3_start_ts=$(date +%s)
+# Process in batches
+batch_num=0
+for ((i=0; i<total_seeds; i+=BATCH_SIZE)); do
+    batch_num=$((batch_num + 1))
+    batch_end=$((i + BATCH_SIZE))
+    [ $batch_end -gt $total_seeds ] && batch_end=$total_seeds
+
+    # Check tmpfs space before each batch
+    ensure_profraw_dir
+
+    echo -e "\n   📦 Processing batch $batch_num (seeds $((i+1))-$batch_end / $total_seeds)..."
+    
+    batch_seeds=("${all_seeds[@]:i:BATCH_SIZE}")
+    
+    now_ts=$(date +%s)
+    remain=$(( STEP3_WALL_TIMEOUT - (now_ts - step3_start_ts) ))
+    if [ "$remain" -le 0 ]; then
+        echo -e "\n❌ Step 3 failed: exceeded wall-clock ${STEP3_WALL_TIMEOUT}s; aborting"
+        exit 2
+    fi
+
+    seeds_to_run=("${batch_seeds[@]}")
+    expected_count=${#batch_seeds[@]}
+    batch_output=""
+    batch_attempt=0
+
+    while [ ${#seeds_to_run[@]} -gt 0 ]; do
+        batch_attempt=$((batch_attempt + 1))
+        echo "   📥 Attempt ${batch_attempt}: running ${#seeds_to_run[@]} seeds for batch $batch_num (output dir: $SEED_SUBDIR)"
+
+        batch_output_file=$(mktemp)
+        batch_pids=()
+        declare -A pid_to_seed=()
+
+        for seed_file in "${seeds_to_run[@]}"; do
+            (run_seed_file "$seed_file" "$SUBDIR_NAME" "$SEED_SUBDIR" >>"$batch_output_file") &
+            pid=$!
+            batch_pids+=("$pid")
+            pid_to_seed["$pid"]="$seed_file"
+            while (( $(jobs -r -p | wc -l) >= MAX_JOBS )); do
+                sleep 0.001
+            done
+        done
+
+        failed_seeds=()
+        last_rc=0
+        for pid in "${batch_pids[@]}"; do
+            if ! wait "$pid"; then
+                last_rc=$?
+                seed_for_pid="${pid_to_seed[$pid]:-}"
+                if [ -n "$seed_for_pid" ]; then
+                    failed_seeds+=("$seed_for_pid")
+                fi
+            fi
+        done
+
+        attempt_output=""
+        if [ -s "$batch_output_file" ]; then
+            attempt_output=$(<"$batch_output_file")
+            if [ -n "$batch_output" ] && [ -n "$attempt_output" ]; then
+                batch_output+=$'\n'"$attempt_output"
+            elif [ -z "$batch_output" ]; then
+                batch_output="$attempt_output"
+            fi
+        fi
+        rm -f "$batch_output_file"
+
+        attempt_timeout=0
+        attempt_success=0
+        if [ -n "$attempt_output" ]; then
+            attempt_timeout=$(printf '%s\n' "$attempt_output" | grep -c "^TIMEOUT$" || true)
+            attempt_success=$(printf '%s\n' "$attempt_output" | grep -c "\.profraw" || true)
+        fi
+        attempt_failed=${#failed_seeds[@]}
+        echo "      Attempt ${batch_attempt} result: success $attempt_success, timeout $attempt_timeout, failed $attempt_failed / ${#seeds_to_run[@]}"
+
+        if [ ${#failed_seeds[@]} -gt 0 ]; then
+            if is_tmpfs_space_low; then
+                echo "   ⚠️  Batch $batch_num attempt ${batch_attempt} has ${#failed_seeds[@]} failed seeds; tmpfs low, falling back to disk and retrying..."
+                ensure_profraw_dir 1
+                seeds_to_run=("${failed_seeds[@]}")
+                continue
+            fi
+
+            echo "   ⚠️  Batch $batch_num attempt ${batch_attempt} still has ${#failed_seeds[@]} failed seeds; treating as invalid and skipping"
+            total_failed_seed_count=$((total_failed_seed_count + ${#failed_seeds[@]}))
+        fi
+
+        break
+    done
+
+    batch_timeout=0
+    batch_success=0
+    if [ -n "$batch_output" ]; then
+        batch_timeout=$(printf '%s\n' "$batch_output" | grep -c "^TIMEOUT$" || true)
+        batch_success=$(printf '%s\n' "$batch_output" | grep -c "\.profraw" || true)
+    fi
+    batch_failed=$((expected_count - batch_success - batch_timeout))
+    if [ $batch_failed -lt 0 ]; then
+        batch_failed=0
+    fi
+
+    total_timeout_count=$((total_timeout_count + batch_timeout))
+    total_seed_count=$((total_seed_count + batch_success))
+    total_processed=$((total_processed + batch_end - i))
+    
+    echo "      📊 Final batch result: success $batch_success, timeout $batch_timeout, failed $batch_failed"
+    echo "      📈 Cumulative: success $total_seed_count, timeout $total_timeout_count, processed $total_processed / $total_seeds"
+
+    # Check timeout ratio (start after at least 50 seeds processed)
+    if [ "${USE_TIMEOUT}" -eq 1 ] && [ "$total_processed" -ge 50 ]; then
+        timeout_percentage=$((total_timeout_count * 100 / total_processed))
+        echo "      Current timeout ratio: ${timeout_percentage}%"
+
+        if [ "$timeout_percentage" -ge "$TIMEOUT_PERCENTAGE_THRESHOLD" ]; then
+            echo -e "\n❌ Step 3 failed: timeout ratio (${timeout_percentage}%) exceeded threshold (${TIMEOUT_PERCENTAGE_THRESHOLD}%), aborting"
+            echo "   Processed $total_processed seeds: timeout $total_timeout_count, success $total_seed_count"
+            exit 2  # Exit code 2 indicates timeout abandon
+        fi
+    fi
+done
+
+echo -e "\n   ✅ Final totals: processed $total_processed, success $total_seed_count, timeout $total_timeout_count"
+echo "   Invalid/failed seeds: $total_failed_seed_count"
+
+[ $total_seed_count -eq 0 ] && { echo -e "\n❌ Step 3 failed: no valid profraw"; exit 1; }
+echo -e "\n✅ Step 3 complete: generated $total_seed_count profraw"
+
+# -------------------------- Step 4: Merge profraw in chunks → total_profdata --------------------------
+echo -e "\n🚀 Step 4: Merge profraw in chunks → total_profdata..."
+
+# profdata merge threads
+PROFDATA_THREADS="${PROFDATA_THREADS:-$MAX_JOBS}"
+if ! [[ "$PROFDATA_THREADS" =~ ^[0-9]+$ ]]; then PROFDATA_THREADS=1; fi
+[ "$PROFDATA_THREADS" -lt 1 ] && PROFDATA_THREADS=1
+echo "   ℹ️ profdata merge threads: $PROFDATA_THREADS"
+
+# Collect all valid profraw files (from all valid dirs)
+# Read dirs from file list instead of array
+declare -a all_profraw=()
+total_profraw=0
+
+if [ -f "$VALID_DIRS_FILE" ]; then
+    while IFS= read -r dir; do
+        if [ -n "$dir" ] && [ -d "$dir" ]; then
+            mapfile -t dir_profraw < <(find "$dir" -type f -name "*.profraw" -size +0c)
+            dir_count=${#dir_profraw[@]}
+            if [ $dir_count -gt 0 ]; then
+                all_profraw+=("${dir_profraw[@]}")
+                total_profraw=$((total_profraw + dir_count))
+                echo "   ℹ️ Dir $dir: found $dir_count profraw"
+            fi
+        fi
+    done < "$VALID_DIRS_FILE"
+else
+    # Fallback: if file list missing, use array (compat)
+    for dir in "${VALID_SEED_SUBDIRS[@]}"; do
+        if [ -d "$dir" ]; then
+            mapfile -t dir_profraw < <(find "$dir" -type f -name "*.profraw" -size +0c)
+            dir_count=${#dir_profraw[@]}
+            if [ $dir_count -gt 0 ]; then
+                all_profraw+=("${dir_profraw[@]}")
+                total_profraw=$((total_profraw + dir_count))
+                echo "   ℹ️ Dir $dir: found $dir_count profraw"
+            fi
+        fi
+    done
+fi
+
+if [ $total_profraw -eq 0 ]; then
+    echo "❌ Step 4 failed: no valid profraw files found"
+    exit 1
+fi
+
+echo "   ℹ️ Found $total_profraw valid profraw files"
+
+# Compute chunk size (10%, min 50 per chunk to avoid excessive overhead)
+PROFRAW_CHUNK_SIZE=$(( (total_profraw + 9) / 10 ))
+[ "$PROFRAW_CHUNK_SIZE" -lt 50 ] && PROFRAW_CHUNK_SIZE=50  # At least 50 per chunk
+[ "$PROFRAW_CHUNK_SIZE" -gt "$total_profraw" ] && PROFRAW_CHUNK_SIZE="$total_profraw"  # Do not exceed total
+echo "   ℹ️ Chunk size: $PROFRAW_CHUNK_SIZE profraw/chunk (dynamic: 10% and min 50)"
+
+# Merge profraw chunks → part_N.profdata
+declare -a PART_PROFDATA_LIST=()
+chunk_num=0
+
+for ((i=0; i<total_profraw; i+=PROFRAW_CHUNK_SIZE)); do
+    chunk_num=$((chunk_num + 1))
+    chunk_end=$((i + PROFRAW_CHUNK_SIZE))
+    [ $chunk_end -gt $total_profraw ] && chunk_end=$total_profraw
+    
+    part_profdata="$OUTPUT_DIR/part_${chunk_num}.profdata"
+    echo -e "\n   📦 Merging chunk $chunk_num (profraw $((i+1))-$chunk_end / $total_profraw) → $part_profdata"
+    
+    # Get profraw files for this chunk
+    chunk_profraw=("${all_profraw[@]:i:PROFRAW_CHUNK_SIZE}")
+
+    # Use response file to avoid ARG_MAX and whitespace issues
+    chunk_list=$(mktemp)
+    printf '%s\n' "${chunk_profraw[@]}" > "$chunk_list"
+
+    # Merge current chunk (serial, but multi-threaded internally)
+    llvm-profdata merge --output="$part_profdata" --num-threads="$PROFDATA_THREADS" @"$chunk_list" 2>&1
+    rc=$?
+    rm -f "$chunk_list"
+
+    if [ $rc -eq 0 ] && [ -s "$part_profdata" ]; then
+        PART_PROFDATA_LIST+=("$part_profdata")
+        echo "      ✅ Chunk $chunk_num merged successfully"
+    else
+        echo "      ❌ Chunk $chunk_num merge failed"
+        [ -f "$part_profdata" ] && rm -f "$part_profdata"
+    fi
+done
+
+if [ ${#PART_PROFDATA_LIST[@]} -eq 0 ]; then
+    echo -e "\n❌ Step 4 failed: no chunk profdata merged successfully"
+    exit 1
+fi
+
+echo -e "\n   ℹ️ Successfully merged ${#PART_PROFDATA_LIST[@]} chunk profdata"
+
+# Merge all part_*.profdata → coverage_total.profdata
+total_profdata="$OUTPUT_DIR/coverage_total.profdata"
+echo "   📦 Final merge: ${#PART_PROFDATA_LIST[@]} chunks → $total_profdata"
+
+# Use response file to avoid ARG_MAX and whitespace issues
+final_list=$(mktemp)
+printf '%s\n' "${PART_PROFDATA_LIST[@]}" > "$final_list"
+
+llvm-profdata merge --output="$total_profdata" --num-threads="$PROFDATA_THREADS" @"$final_list" 2>&1
+rc=$?
+rm -f "$final_list"
+
+if [ $rc -ne 0 ] || [ ! -s "$total_profdata" ]; then
+    echo "❌ Step 4 failed: final profdata merge error"
+    exit 1
+fi
+
+echo "✅ Step 4 complete: total profdata → $total_profdata"
+
+# -------------------------- Step 5: Generate LCOV info report --------------------------
+echo -e "\n🚀 Step 5: Generate LCOV info report..."
+lcov_info_report="$OUTPUT_DIR/coverage_total.info"
+llvm-cov export \
+    --format=lcov \
+    --show-branch-summary \
+    --show-region-summary \
+    --show-instantiation-summary \
+    "$DRIVER_BIN" \
+    -instr-profile="$total_profdata" > "$lcov_info_report" || {
+    echo "❌ Step 5 failed: LCOV info report generation error"
+    exit 1
+}
+echo "✅ Step 5 complete: LCOV info report → $lcov_info_report"
+
+# -------------------------- Summary --------------------------
+echo -e "\n=== All steps complete! ==="
+echo "   Total profdata: $total_profdata"
+echo "   LCOV info report: $lcov_info_report"
+
+# -------------------------- Clean temp subdirs --------------------------
+echo -e "\n🧹 Step 6: Clean temporary files..."
+
+# Delete all temp dirs in VALID_SEED_SUBDIRS
+# Prefer file list
+if [ -f "$VALID_DIRS_FILE" ]; then
+    while IFS= read -r dir; do
+        if [ -n "$dir" ] && [ -d "$dir" ]; then
+            rm -rf "$dir"
+            # Distinguish log by dir location
+            if [[ "$dir" == "$TMPFS_PROFRAW_DIR"* ]]; then
+                echo "   ✅ Removed tmpfs temp dir $dir"
+            else
+                echo "   ✅ Removed temp dir $dir"
+            fi
+        fi
+    done < "$VALID_DIRS_FILE"
+else
+    # Fallback: if file list missing, use array
+    for dir in "${VALID_SEED_SUBDIRS[@]}"; do
+        if [ -d "$dir" ]; then
+            rm -rf "$dir"
+            # Distinguish log by dir location
+            if [[ "$dir" == "$TMPFS_PROFRAW_DIR"* ]]; then
+                echo "   ✅ Removed tmpfs temp dir $dir"
+            else
+                echo "   ✅ Removed temp dir $dir"
+            fi
+        fi
+    done
+fi
+
+# If tmpfs was used but not cleaned (fallback case), ensure cleanup
+if [ "$HAS_USED_TMPFS" -eq 1 ] && [ -d "$TMPFS_PROFRAW_DIR/$SUBDIR_NAME" ]; then
+    echo "   ✅ Cleaned leftover tmpfs dir $TMPFS_PROFRAW_DIR/$SUBDIR_NAME"
+    rm -rf "$TMPFS_PROFRAW_DIR/$SUBDIR_NAME"
+fi
+
+# part_*.profdata are cleaned via trap in cleanup_temp_files()
+echo "   ℹ️  Note: zero-byte files are removed during trap cleanup to avoid leftovers"
+echo "✅ Step 6 complete: temporary files cleaned"
