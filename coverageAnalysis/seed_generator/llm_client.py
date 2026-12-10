@@ -14,6 +14,7 @@ from typing import List, Dict, Optional
 from .seed_reader import SeedMode
 from harness_generator.token_logger import append_token_log
 from harness_generator.utils import extract_json_from_response
+from reason_context import load_reason_trace
 
 
 class SeedLLMClient:
@@ -33,14 +34,39 @@ class SeedLLMClient:
         :param model: Model name to use
         :param max_retries: Maximum retry attempts
         """
-        self.api_url = api_url
-        self.api_key = api_key
-        self.model = model
+        self.api_url = api_url or os.environ.get("PROTEUS_LLM_API_URL", "")
+        self.api_key = api_key or os.environ.get("PROTEUS_LLM_API_KEY", "")
+        self.model = model or os.environ.get("PROTEUS_LLM_MODEL", "")
         self.max_retries = max_retries
         self.headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}"
+            "Authorization": f"Bearer {self.api_key}"
         }
+
+    def ask_json(self, prompt: str) -> Optional[Dict]:
+        """Make a structured request for Kaitai schema/refinement/field values."""
+        payload = {"model": self.model, "messages": [
+            {"role": "system", "content": "Return only a valid JSON object."},
+            {"role": "user", "content": prompt}],
+            "max_tokens": 16384, "temperature": 0.2}
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = requests.post(self.api_url, headers=self.headers, json=payload, timeout=300)
+                response.raise_for_status()
+                data = response.json()
+                try:
+                    append_token_log(self.model, {"max_tokens": payload["max_tokens"]}, data,
+                                     "retry" if attempt else "normal")
+                except Exception as log_exc:
+                    print(f"Kaitai token logging failed: {log_exc}", file=sys.stderr)
+                result = extract_json_from_response(data["choices"][0]["message"]["content"])
+                if isinstance(result, dict):
+                    return result
+            except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
+                print(f"Kaitai LLM request {attempt + 1} failed: {exc}", file=sys.stderr)
+            if attempt < self.max_retries:
+                time.sleep(min(30, 2 * (attempt + 1)))
+        return None
 
     def generate_seed(
         self,
@@ -192,6 +218,13 @@ class SeedLLMClient:
 
         Execute the analysis and generate the input now.
         """
+        diagnosis = load_reason_trace("seed")
+        if diagnosis:
+            prompt += ("\nDIAGNOSTIC AGENT HANDOFF: satisfy these observed data constraints "
+                       "while preserving the input format.\n" +
+                       json.dumps({"reason_trace": diagnosis.get("reason_trace"),
+                                   "constraints": diagnosis.get("constraints"),
+                                   "evidence": diagnosis.get("evidence")}, ensure_ascii=False))
         return prompt
 
     def _call_llm_api_internal(

@@ -38,3 +38,17 @@ library/
 report-*.md
 CLAUDE.md
 README_zh.md
+
+# Local credentials and adaptive run outputs
+.env
+.env.*
+!.env.example
+/config.toml
+/coverageAnalysis/config.toml
+/.venv/
+/__pycache__/
+*.py[cod]
+/runs/
+/work/
+/logs/
+/build/

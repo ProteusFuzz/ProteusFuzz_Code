@@ -1,614 +1,437 @@
-<div align="center">
-
 # ProteusFuzz
 
-**Adaptive Closed-Loop Fuzzing System: Continuous Diagnosis and Repair of Fuzzer Blockers**
+ProteusFuzz is a fuzzing framework for C/C++ libraries. It combines static knowledge-driven harness generation with runtime coverage feedback. When coverage reaches a plateau, the system diagnoses the blocker, selects seed or harness generation, validates the result, and continues fuzzing.
 
-[![Python](https://img.shields.io/badge/Python-3.12+-blue.svg)](https://www.python.org/downloads/)
-[![AFL++](https://img.shields.io/badge/Fuzzer-AFL++-orange.svg)](https://github.com/AFLplusplus/AFLplusplus)
+**This repository contains the code implementation for the following paper:**
 
-</div>
+**[Paper on IEEE Xplore - Document 11677698](https://ieeexplore.ieee.org/abstract/document/11677698)**
 
----
+## Contents
 
-## 📖 Project Overview
+- [1. Workflow and Components](#1-workflow-and-components)
+- [2. Repository Structure](#2-repository-structure)
+- [3. Environment and Installation](#3-environment-and-installation)
+- [4. LLM Configuration](#4-llm-configuration)
+- [5. Generate Initial Harnesses for a Library](#5-generate-initial-harnesses-for-a-library)
+- [6. Configure Coverage Analysis and Generation](#6-configure-coverage-analysis-and-generation)
+- [7. Run Adaptive Fuzzing](#7-run-adaptive-fuzzing)
+- [8. Plateau Timing and MDG Modes](#8-plateau-timing-and-mdg-modes)
+- [9. Binary Seed Generation with Kaitai](#9-binary-seed-generation-with-kaitai)
+- [10. Outputs and Progress](#10-outputs-and-progress)
+- [11. Citation and Attribution](#11-citation-and-attribution)
 
-**ProteusFuzz** is an adaptive closed-loop fuzzing system built on the [PromeFuzz](https://github.com/pvz122/PromeFuzz) framework, focusing on continuous diagnosis and repair of runtime Fuzzer Blockers to improve code coverage and vulnerability discovery.
+## 1. Workflow and Components
 
-### Core Innovations
+**Our workflow is illustrated below.** Click the diagram to open the original [workflow PDF](workflow.pdf).
 
-Unlike traditional one-shot LLM generation approaches, ProteusFuzz employs a **closed-loop feedback mechanism** combining the following key technologies:
+[![Our ProteusFuzz workflow](img/proteusfuzz-workflow.png)](workflow.pdf)
 
-- **🔍 Fine-grained Static Knowledge Extraction**: Extract structured knowledge from source code, documentation, and API usage patterns
-- **🔄 Dynamic Fuzzing Feedback**: Real-time analysis of coverage data to identify uncovered code paths
-- **🎯 Targeted Repair Strategies**: Precise repairs based on empirical taxonomy (seed-related vs harness-related)
-- **🧬 Format-Compatible Seed Synthesis**: Generate high-quality test seeds conforming to input format constraints
-- **🛠️ State-Aware Harness Optimization**: Dynamically adjust fuzzing harnesses based on program state
-
-### Empirical Taxonomy
-
-ProteusFuzz establishes a systematic Blocker classification system:
-
-| Type | Description | Repair Strategy |
-|------|-------------|-----------------|
-| **Seed-related** | Insufficient or format-mismatched seed inputs | Generate format-compatible new seeds |
-| **Harness-related** | Harness logic defects or state initialization issues | Optimize harness program logic |
-| **Mixed** | Both seed and harness issues present | Collaborative optimization of both |
-| **Uncertain** | Requires further analysis | Manual intervention or deep diagnosis |
-
----
-
-## 🏗️ System Architecture
-
-ProteusFuzz consists of three core components forming a complete closed-loop feedback system:
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    ProteusFuzz Closed-Loop System                │
-└─────────────────────────────────────────────────────────────────┘
-
-┌──────────────┐      ┌──────────────────┐      ┌─────────────────┐
-│  PromeFuzz   │ ───▶ │ CoverageAnalysis │ ───▶ │    Blockers     │
-│  Initial Gen │      │  Coverage Analyze│      │ Smart Diagnosis │
-└──────────────┘      └──────────────────┘      └─────────────────┘
-       │                       │                         │
-       │                       ▼                         ▼
-       │              ┌──────────────────┐      ┌─────────────────┐
-       │              │ Uncovered Code   │      │ Blocker Classify│
-       │              │ API Chain Trace  │      │ Repair Strategy │
-       │              └──────────────────┘      └─────────────────┘
-       │                       │                         │
-       │                       ▼                         │
-       │              ┌──────────────────┐              │
-       └─────────────▶│ Harness/Seed Gen │◀─────────────┘
-                      │ Verify & Optimize│
-                      └──────────────────┘
-                               │
-                               ▼
-                      ┌──────────────────┐
-                      │  New Fuzzing     │
-                      │  Coverage Boost  │
-                      └──────────────────┘
+```text
+Library source / headers / documentation / consumer usage
+    | Static extraction, knowledge comprehension, and API scheduling
+Initial harnesses + initial corpus
+    | Compilation, AFL++ fuzzing, and periodic coverage replay
+Coverage plateau
+    | Target selection, runtime tracing, and blocker diagnosis
+    +-- seed: input or format constraints -> generate and validate a seed
+    +-- harness: missing API capability or state -> generate and validate a driver
+    +-- continue: collect more evidence or continue the current campaign
+    | Install accepted artifacts and prepare the next round
+Continue fuzzing within the time budget and round limit
 ```
 
-### Component Description
+| Component | Entry point or module |
+| --- | --- |
+| Initial static analysis, documentation comprehension, and harness generation | `PromeFuzz.py`, `src/`, `cli/` |
+| Target information from LCOV and static metadata | `coverageAnalysis/run_pipeline.sh` |
+| Coverage plateau detection | `coverageAnalysis/adaptive_trigger.py` |
+| Diagnosis, remediation selection, validation, installation, and campaign control | `coverageAnalysis/adaptive_controller.py` |
+| Seed and harness generation | `coverageAnalysis/generate_seed_main.py`, `coverageAnalysis/generate_harness_main.py` |
+| KSY compilation and binary serialization | `coverageAnalysis/seed_generator/kaitai.py` |
+| Optional batch blocker analysis | `blockers/` |
 
-1. **PromeFuzz**: Knowledge-driven initial fuzzing harness generation framework
-   - Preprocessing: Extract API signatures, call graphs, type dependencies
-   - Comprehension: Use LLM to extract semantic knowledge from documentation
-   - Generation: Generate initial fuzzing harnesses
-   - Analysis: Intelligent classification of crashes
+`blockers/` provides a separate batch classification workflow. Adaptive campaigns use the controller's built-in online diagnosis.
 
-2. **CoverageAnalysis**: Coverage-driven automated toolchain
-   - Extract uncovered code from LCOV reports
-   - Trace API call chains using BFS algorithm
-   - Automatically generate targeted harnesses and seeds
-   - Compile and runtime verification (with auto-repair)
+The controller integrates a target library through commands configured in JSON: build the fuzz target, replay coverage, collect a trace, and validate seeds and harnesses. Section 6 describes this interface.
 
-3. **Blockers**: LLM-based parallel diagnosis system
-   - Analyze source code and call chains of uncovered functions
-   - Diagnose blocker root causes (seed/harness/mixed/uncertain)
-   - Generate actionable repair recommendations
-   - Support checkpoint resumption and parallel processing
+## 2. Repository Structure
 
----
+```text
+ProteusFuzz/
+├── README.md                     # Main usage guide
+├── workflow.pdf                  # Our workflow diagram
+├── img/proteusfuzz-workflow.png   # Workflow preview for this README
+├── PromeFuzz.py                   # Initial analysis and generation CLI
+├── PromeFuzz.md                   # Upstream framework documentation
+├── config.template.toml          # Initial generation configuration
+├── libraries.template.toml       # Library configuration reference
+├── requirements.txt / pyproject.toml
+├── Dockerfile / setup.sh / CMakeLists.txt
+├── src/                          # Analysis, comprehension, scheduling, and generation
+├── cli/                          # CLI subcommands
+├── processor/                    # C/C++ and Rust processing tools
+├── coverageAnalysis/             # Coverage pipeline and adaptive controller
+│   ├── adaptive_config.example.json
+│   ├── config.template.toml
+│   └── tests/                    # Adaptive workflow tests
+├── blockers/                     # Batch blocker analysis
+├── database/
+│   ├── <library>/                # Fetch/build scripts, lib.toml, and initial inputs
+│   ├── utils/                    # Fuzzing, coverage replay, and crash collection
+│   └── experiments/              # Upstream experiment utilities
+├── docs/legacy/                  # Historical documentation
+└── EXPORT_MANIFEST.json          # File inventory and checksums
+```
 
-## 📋 Prerequisites
+The repository includes framework source, library build scripts, and initial inputs. Prepare the runtime environment and build target libraries using the steps below.
 
-### System Requirements
+## 3. Environment and Installation
 
-| Component | Version Requirement | Notes |
-|-----------|---------------------|-------|
-| **Operating System** | Linux (Ubuntu 20.04+ recommended) | Must support AFL++ and LLVM |
-| **Python** | ≥ 3.12 | PromeFuzz core dependency |
-| **Clang/LLVM** | ≥ 14.0 | Code analysis and coverage collection |
-| **AFL++** | ≥ 4.0c | Fuzzing engine |
-| **Memory** | ≥ 16GB | AST parsing requires substantial memory |
-| **Storage** | ≥ 50GB | Coverage reports, harnesses, and seeds |
+### 3.1 Runtime Requirements
 
----
+Run the full testing workflow on Linux. On macOS or Windows, use a Linux Docker container for compilation, fuzzing, and coverage replay.
 
-## 🚀 Quick Start
+| Dependency | Purpose |
+| --- | --- |
+| Python 3.12+ | Main CLI, adaptive controller, and Python dependencies |
+| Clang / LLVM and libclang | AST analysis, compilation, coverage instrumentation, and call graphs |
+| `llvm-profdata`, `llvm-cov` | LLVM coverage processing; use versions matching the compiler |
+| CMake, Make, C/C++ build tools, Bear | Build tools and compilation databases |
+| AFL++ | Fuzzing engine; the Dockerfile uses v4.33c |
+| LCOV, tmux | Coverage utilities and terminal sessions |
+| Kaitai Struct compiler | KSY compilation, used with the Python runtime |
 
-> [!IMPORTANT]
-> Before using ProteusFuzz, ensure you have completed the following preparations:
-> 1. Complete the initial fuzzing process using PromeFuzz
-> 2. Generate coverage reports and crash reports
-> 3. Configure LLM API
->
-> For detailed PromeFuzz usage guide, refer to: [PromeFuzz.md](./PromeFuzz.md) or [PromeFuzz Repository](https://github.com/pvz122/PromeFuzz)
+Some libraries require additional system packages listed in their `install_deps.sh`. Resource usage depends on library size, AST parallelism, and the number of fuzzing instances.
 
-Below, we demonstrate the end-to-end workflow through a complete example using **pugixml**.
+### 3.2 Docker
 
-### Step 1: Obtain Source Information for Uncovered Code
-
-#### 1.1 Build Target Library
-
-First, build all necessary versions of the target library (normal, ASan, GCov, Coverage, AFL++):
+From the repository root:
 
 ```bash
-cd database/pugixml/
+docker build -t proteusfuzz:local .
+docker run -it --name proteusfuzz-local --shm-size=16g proteusfuzz:local bash
+```
 
-# get source code
-./fetch.sh 
+The image uses `/promefuzz` as its working directory and installs dependencies, processing tools, and AFL++. The adaptive launcher uses `.venv/bin/python`. On first entering the container, run:
 
-# Build all library versions
+```bash
+cd /promefuzz
+apt-get update
+apt-get install -y python3.12-venv lcov
+python3.12 -m venv --system-site-packages .venv
+source .venv/bin/activate
+```
+
+For Kaitai seed generation, also install the Kaitai Struct compiler and add it to `PATH`.
+
+### 3.3 Native Linux Installation
+
+The following example assumes an Ubuntu environment with Python 3.12 packages:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential cmake bear git autoconf automake libtool \
+  clang llvm libclang-dev clang-format libomp-dev lcov tmux \
+  python3.12 python3.12-dev python3.12-venv
+
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+bash setup.sh
+```
+
+Install AFL++ separately and make `afl-fuzz`, `afl-clang-fast`, and `afl-clang-fast++` available. Some library build scripts use `AFLPP_PATH`. `setup.sh` clears and rebuilds the root `build/` directory.
+
+## 4. LLM Configuration
+
+### 4.1 Adaptive Diagnosis and Seed / Harness Generation
+
+Set the following variables in the shell or container that runs the controller. This example uses Bash:
+
+```bash
+read -r -s -p 'PROTEUS_LLM_API_KEY: ' PROTEUS_LLM_API_KEY
+echo
+export PROTEUS_LLM_API_KEY
+export PROTEUS_LLM_API_URL='https://YOUR_API_HOST/v1/chat/completions'
+export PROTEUS_DIAGNOSTIC_MODEL='YOUR_DIAGNOSTIC_MODEL'
+export PROTEUS_LLM_MODEL='YOUR_GENERATION_MODEL'
+```
+
+The service must support the Chat Completions request and response format. Use model names available from your provider.
+
+| Variable | Purpose |
+| --- | --- |
+| `PROTEUS_LLM_API_KEY` | API key for diagnosis and generation |
+| `PROTEUS_LLM_API_URL` | Adaptive API endpoint; overrides the controller JSON endpoint |
+| `PROTEUS_DIAGNOSTIC_MODEL` | Diagnostic model; overrides `diagnostic_model` in JSON |
+| `PROTEUS_LLM_MODEL` | Generation model; the controller can also populate it from `generation_model` |
+| `CONFIG_FILE` | TOML configuration for coverage analysis and generation |
+
+Check whether the variables are set:
+
+```bash
+python - <<'PY'
+import os
+print('API key configured:', bool(os.environ.get('PROTEUS_LLM_API_KEY')))
+print('API URL configured:', bool(os.environ.get('PROTEUS_LLM_API_URL')))
+PY
+```
+
+For Docker, set the variables inside the container or pass exported host variables with `docker exec -e VARIABLE_NAME ...`.
+
+### 4.2 Initial Static Generation
+
+`PromeFuzz.py` reads model settings from `[llm]` and the stage-specific fields in the root TOML configuration.
+
+```bash
+cp config.template.toml config.toml
+python PromeFuzz.py configure --help
+```
+
+Fill in the endpoint, model names, embedding model, and key in your local `config.toml`. Adaptive generation uses the environment variables in Section 4.1.
+
+## 5. Generate Initial Harnesses for a Library
+
+### 5.1 Libraries in the Database
+
+For a first-time `pugixml` setup, run the following from the repository root. If the source is already available, proceed to the relevant build step:
+
+```bash
+cd database/pugixml
+bash fetch.sh
 cd latest
-
-./build.sh normal && \
-./build.sh asan && \
-./build.sh gcov && \
-./build.sh cov && \
-AFLPP_PATH=/usr/local/bin ./build.sh aflpp
-
-# Build main harness (skip if already built)
-cd out/fuzz_driver
-./build_aflpp_synthesized_driver.sh && \
-./build_gcov_synthesized_driver.sh && \
-./build_cov_synthesized_driver.sh
+bash build.sh normal
+bash build.sh asan
+bash build.sh cov
+# Configure AFLPP_PATH for your AFL++ installation before this build.
+bash build.sh aflpp
+cd ../../..
 ```
 
-#### 1.2 Collect Coverage Data
+To pin a source revision, pass a commit to the library's fetch script where supported. Install any additional dependencies listed in `install_deps.sh`.
 
-Configure and execute coverage collection:
+Check the headers, `compile_commands_path`, documentation, consumer sources, build arguments, and output directory in `database/pugixml/latest/lib.toml`, then run:
 
 ```bash
-cd database/utils
-
-# Configure fuzz.toml
-# Modify out_base_path to the output path from previous fuzz configuration
-# Example: out_base_path = "../pugixml/latest/fuzz"
-
-# Collect coverage
-./cov.py -p pugixml -v latest -fi promefuzz --pool-size=16
+source .venv/bin/activate
+python PromeFuzz.py -F database/pugixml/latest/lib.toml preprocess
+python PromeFuzz.py -F database/pugixml/latest/lib.toml comprehend
+python PromeFuzz.py -F database/pugixml/latest/lib.toml generate
 ```
 
-#### 1.3 Generate Coverage Report
+`comprehend` and `generate` call the model service. `-F` selects the library configuration, and `--config` selects the model and workflow configuration. A single-library configuration can omit `-L`; select a library name when using a multi-library configuration.
 
-Configure and execute the `generate_coverage.sh` script:
+### 5.2 Adding a New Library
+
+1. Create `database/<library>/` and provide fetch, dependency installation, and build scripts using an existing library as a reference.
+2. Prepare normal, ASan, LLVM coverage, and AFL++ builds, along with a valid `compile_commands.json`.
+3. Configure the library using `libraries.template.toml` and a similar library's `lib.toml`, then run initial analysis and generation.
+4. Prepare an initial corpus, a compilable active driver, and a way to replay a single input file.
+5. Connect coverage analysis and integration commands as described in Sections 6 and 7.
+
+A library integration supplies build, coverage replay, trace collection, and artifact validation commands. The controller invokes them through its configuration.
+
+## 6. Configure Coverage Analysis and Generation
+
+The workflow uses three configuration layers:
+
+| Configuration | Purpose |
+| --- | --- |
+| Root `config.toml` and library `lib.toml` | Initial static analysis and harness generation |
+| `coverageAnalysis/config.toml`, or the TOML selected by `CONFIG_FILE` | Coverage analysis, driver / seed generation, example inputs, and entry routing |
+| `adaptive_config.json` | Fuzzing lifecycle, plateau detection, diagnosis, validation, and installation |
+
+### 6.1 Coverage Analysis TOML
 
 ```bash
-# Edit generate_coverage.sh, modify the following fields (usually just replace library name)
-# BASE_DIR="/root/cov_fuzz/database/pugixml/latest"
-# UTILS_DIR="/root/cov_fuzz/database/utils/pugixml/latest"
-
-./generate_coverage.sh
+cp coverageAnalysis/config.template.toml coverageAnalysis/config.toml
 ```
 
-**Output Files**:
-- `$COV_DIR/coverage_full.info`: LCOV format coverage report
-- `$COV_DIR/coverage_summary.json`: JSON format coverage summary
+Configure these sections:
 
-#### 1.4 Extract Uncovered Code Information
+- `[general].output_dir`: analysis output directory.
+- `[inputs]`: LCOV, preprocessor metadata (`meta/info/api`), Comprehender output, compilation database, and driver paths.
+- `[file_mappings]`: source path mappings between static metadata and coverage reports.
+- `[fuzzing_artifacts]`: existing drivers, harnesses, and seed directories.
+- `[seed_generation]`: entry driver, example seed, and text / binary mode.
+- `[next_round]`: generated artifacts and subsequent corpus directories.
 
-Configure and execute the `update_toml_paths.py` script to generate file path mappings:
+Replay the corpus with an LLVM coverage build to produce LCOV, then run the analysis pipeline:
 
 ```bash
-cd database/utils
-
-# Edit update_toml_paths.py, configure the following paths
+cd coverageAnalysis
+export CONFIG_FILE="$PWD/config.toml"
+bash run_pipeline.sh --target-selection dominator
+cd ..
 ```
 
-```python
-CONFIG = {
-    # Coverage statistics JSON file path (generated by generate_coverage.sh)
-    "coverage_json_path": "/root/cov_fuzz/database/utils/pugixml/latest/cov/coverage_summary.json",
+The pipeline aligns compilation database paths, extracts uncovered lines, matches function ranges, constructs API call chains, merges block information, and prepares LLM inputs. Use LCOV and static metadata from the same source revision.
 
-    # Preprocessor-generated meta.json file path
-    "meta_json_path": "/root/cov_fuzz/database/pugixml/latest/out/preprocessor/meta.json",
+### 6.2 Adaptive JSON and Integration Commands
 
-    # Output path mapping JSON file
-    "output_json_path": "/root/cov_fuzz/coverageAnalysis/pugixml/file_mappings.json"
+```bash
+mkdir -p runs/my-library
+cp coverageAnalysis/adaptive_config.example.json runs/my-library/adaptive_config.json
+```
+
+Fill in paths, model names, and integration commands. Relative file paths in JSON are resolved against the JSON file's directory. Commands run in their configured working directories; absolute paths simplify initial setup.
+
+| Field | Expected value |
+| --- | --- |
+| `prepare_fuzz_command` | Rebuild the next fuzz target from `active_harness` |
+| `fuzz_command` | Run AFL++ in the foreground using `exec ...`, under controller process management |
+| `coverage_refresh_command` / `coverage_lcov` | Replay the corpus and refresh LCOV; specify the output report |
+| `pipeline_command` / `pipeline_workdir` | Select a target and refresh knowledge inputs; specify the working directory |
+| `selected_target_json` / `knowledge_json` | Target selection and enriched target information produced by the pipeline |
+| `trace_command` / `trace_json` | Collect runtime calls and observations from the active harness |
+| `static_knowledge_json` | Optional additional static knowledge; the configured file must exist |
+| `active_harness` | Active driver source read by the build command |
+| `generation_workdir` / `generation_config_file` | Generation working directory and optional TOML path |
+| `seed_validate_command` | Verify that a generated seed reaches the target with the active driver |
+| `harness_validate_command` | Build a candidate driver and verify target coverage |
+| `seed_queue_dir` / `harness_output_dir` | Installation directories for accepted seeds and drivers |
+| `diagnosis_json` / `journal_jsonl` | Diagnosis and campaign records |
+| `metadata_dependency_graph` / `mdg_mode` | Optional MDG configuration; see Section 8 |
+
+Validation commands use placeholders such as `{seed}`, `{driver}`, `{target_file}`, and `{target_line}` as appropriate. Trace commands use `{trace}`. Return exit code 0 on success and a nonzero exit code on failure.
+
+To disable MDG, set `mdg_mode=off` and remove the unused `metadata_dependency_graph` field. Configured knowledge, trace, and graph paths should point to files produced by their corresponding stages.
+
+## 7. Run Adaptive Fuzzing
+
+After preparing the configuration and inputs, run these commands from the repository root:
+
+```bash
+source .venv/bin/activate
+export ADAPTIVE_CONFIG="$PWD/runs/my-library/adaptive_config.json"
+export CONFIG_FILE="$PWD/coverageAnalysis/config.toml"
+```
+
+### 7.1 Check Inputs
+
+```bash
+bash coverageAnalysis/run_adaptive.sh campaign \
+  --config "$ADAPTIVE_CONFIG" --check-only
+```
+
+`--check-only` reads the configuration and checks required files. Use the build command and API connectivity test to check compilation and model access.
+
+### 7.2 Diagnose an Existing Target Once
+
+```bash
+bash coverageAnalysis/run_adaptive.sh resolve --config "$ADAPTIVE_CONFIG"
+```
+
+`resolve` uses existing coverage, target information, and trace data to run one diagnosis, followed by generation, validation, and installation as selected. It starts immediately without waiting for a plateau. Run one controller at a time for each working directory.
+
+### 7.3 Fuzz Until One Plateau and Remediate Once
+
+```bash
+bash coverageAnalysis/run_adaptive.sh campaign \
+  --config "$ADAPTIVE_CONFIG" --once
+```
+
+### 7.4 Run Multiple Rounds
+
+```bash
+bash coverageAnalysis/run_adaptive.sh campaign --config "$ADAPTIVE_CONFIG"
+```
+
+Use tmux for long-running sessions. Ctrl+C stops the fuzzing processes managed by the controller. The journal records round outcomes; configured preparation and fuzzing commands manage corpus merging and the next output directory.
+
+`test_one_library_adaptive.sh` is a single-library test wrapper that runs `resolve` by default. Pass `--repo "$PWD"` when using it. Its API connectivity check sends a test request. Use `campaign` above for continuous multi-round execution.
+
+## 8. Plateau Timing and MDG Modes
+
+### 8.1 Configure the Plateau Window
+
+Add these timing and budget fields to the complete controller JSON:
+
+```json
+{
+  "plateau_minutes": 30,
+  "min_runtime_minutes": 30,
+  "poll_seconds": 60,
+  "min_gain": 1,
+  "budget_hours": 24,
+  "max_rounds": 20
 }
 ```
 
-```bash
-# Execute script
-python update_toml_paths.py
-```
+- `plateau_minutes`: time since the last coverage increase of at least `min_gain` before declaring a plateau.
+- `min_runtime_minutes`: minimum runtime for the current round before a plateau can trigger.
+- `poll_seconds`: interval between coverage checks; coverage replay also takes time.
+- If coverage increases at minute 25, a 30-minute plateau window typically moves detection to around minute 55.
+- The monitored metric is the number of covered source lines in LCOV.
+- Timing resets each round. `resolve` diagnoses immediately. Installation follows successful generation and validation.
 
-**Output**: Generate path mappings required for the `[file_mappings]` section in `coverageAnalysis/config.toml`.
+Adjust both `plateau_minutes` and `min_runtime_minutes` when setting trigger timing.
 
----
-
-### Step 2: Collect and Process Uncovered Code Information
-
-This step collects and generates processed uncovered code information, i.e., the **Blockers** information we focus on.
+### 8.2 MDG Modes
 
 ```bash
-cd coverageAnalysis
+# Diagnose from source API chains and current evidence with MDG disabled.
+bash coverageAnalysis/run_adaptive.sh resolve --config "$ADAPTIVE_CONFIG" --mdg-mode off
 
-# Configure config.toml (copy from template and edit)
-cp config.template.toml config.toml
-vim config.toml  # Configure parameters according to comments
+# Use an existing state dependency graph.
+bash coverageAnalysis/run_adaptive.sh resolve --config "$ADAPTIVE_CONFIG" \
+  --mdg-mode file --mdg /absolute/path/to/mdg.json
 
-# Build hybrid corpus (merge seeds from different sources)
-python hybrid_builder.py
-# Execute complete coverage analysis pipeline (6 steps)
-./run_pipeline.sh
+# Supplement the configured graph with static-chain information.
+bash coverageAnalysis/run_adaptive.sh resolve --config "$ADAPTIVE_CONFIG" --mdg-mode hybrid
 ```
 
-**Pipeline Steps**:
-1. Fix `compile_commands.json` paths
-2. Extract uncovered lines from LCOV
-3. Get function line number ranges
-4. Trace API call chains (BFS algorithm)
-5. Integrate function block information
-6. Generate LLM input data
+API call chains describe relationships between functions, and API-entry nodes describe harness entry capabilities. Semantic preconditions such as object initialization require corresponding state evidence.
 
-**Output**: `get_info_for_LLM.json` - Contains detailed information for all uncovered code blocks
+## 9. Binary Seed Generation with Kaitai
 
-> [!TIP]
-> For detailed operation guide and configuration instructions, refer to: [coverageAnalysis/README.md](./coverageAnalysis/README.md)
+Kaitai-based binary seed generation is implemented in `coverageAnalysis/seed_generator/kaitai.py`. It uses the `kaitaistruct` Python runtime, PyYAML, and the Kaitai Struct compiler.
 
----
-
-### Step 3: Blockers Intelligent Analysis (Optional but Recommended)
-
-This step uses LLM to perform root cause analysis and classification of blockers, providing guidance for subsequent harness and seed generation.
-
-> [!NOTE]
-> **Prerequisites**: Ensure Claude Code or other LLM CLI tools are installed and configured.
-> - Claude Code installation: https://code.claude.com/docs
-> - After configuration, the `claude` command should be directly runnable
-
-#### 3.1 Configure Blockers Analysis
-
-```bash
-cd blockers
-
-# Edit lib/common.sh, configure the following paths
-vim lib/common.sh
-```
-
-**Key Configuration Items**:
-```bash
-SRC_ROOT="/root/cov_fuzz/database/pugixml/latest/code"  # Source code root directory
-INFO_JSON="/root/cov_fuzz/coverageAnalysis/pugixml/get_info_for_LLM.json"  # Input data
-OUT_DIR="./pugixml_uncovered_results_CLI"  # Output directory
-FINAL_OUT="./pugixml_uncovered_analysis.json" # Final merged output
-LLM_SERVICE="claude"  # LLM service (claude/qwen/codex)
-```
-
-#### 3.2 Execute Parallel Analysis
-
-```bash
-# Use default configuration (all CPU cores)
-./analyze_uncovered_parallel.sh
-
-# Specify number of parallel tasks
-./analyze_uncovered_parallel.sh --jobs 8
-
-# Disable checkpoint resumption (reprocess all tasks)
-./analyze_uncovered_parallel.sh --no-resume
-
-# Fast mode (disable logging and checkpoints)
-./analyze_uncovered_parallel.sh --no-checkpoint --no-logging
-```
-
-#### 3.3 Result Classification
-
-After analysis completes, classify the generated JSON results by decision type:
-
-```bash
-# Move JSON reports to unified directory
-python move_json_reports.py \
-    -s pugixml_uncovered_results_CLI \
-    -d pugixml_uncovered_results_CLI_all_json
-
-# Execute classification (configure paths in cli_decision_classification.py first)
-python cli_decision_classification.py
-```
-
-**Classification Results**:
-- `seed/`: Seed-related issues
-- `driver/`: Harness-related issues
-- `both/`: Mixed issues
-- `uncertain/`: Requires further analysis
-
-> [!TIP]
-> For detailed configuration and usage instructions, refer to: [blockers/README.md](./blockers/README.md)
-
----
-
-### Step 4: Harness and Seed Generation (Without Step 3)
-
-If you skipped the Blockers analysis step, use this method to generate harnesses and seeds.
-
-#### 4.1 Configure LLM API
-
-```bash
-cd coverageAnalysis
-
-# Configure LLM for seed generation
-vim seed_generator/llm_client.py
-# Set: api_url, api_key, model
-
-# Configure LLM for harness generation
-vim harness_generator/llm_client.py
-# Set: api_url, api_key, model
-```
-
-#### 4.2 Execute Generation
-
-```bash
-# Generate seeds
-python coverage_monitor.py seed
-
-# Generate harnesses
-python coverage_monitor.py harness
-```
-
-> [!TIP]
-> Recommended to run scripts in a tmux session, as execution may take considerable time:
-> ```bash
-> tmux new -s proteus-gen
-> python coverage_monitor.py seed
-> # Ctrl+B, D to detach session
-> ```
-
----
-
-### Step 5: Harness and Seed Generation (With Step 3)
-
-If you have completed Blockers analysis, use this method to leverage analysis results for enhanced generation.
-
-#### 5.1 Prepare Configuration Files
-
-```bash
-cd coverageAnalysis
-
-# Copy configuration file to testcli directory
-cp config.toml testcli/config.toml
-cd testcli
-
-# Configure [uncovered_context] section in config.toml
-vim config.toml
-# Configure according to comments in file, usually just replace library name
-```
-
-#### 5.2 Configure LLM API
-
-```bash
-# Configure LLM for seed generation
-vim seed_generator/llm_client.py
-# Set: api_url, api_key, model
-
-# Configure LLM for harness generation
-vim harness_generator/llm_client.py
-# Set: api_url, api_key, model
-```
-
-#### 5.3 Execute Generation
-
-```bash
-# Generate seeds (leveraging Blockers analysis results)
-python coverage_monitor.py seed
-
-# Generate harnesses (leveraging Blockers analysis results)
-python coverage_monitor.py harness
-```
-
-> [!NOTE]
-> Using Blockers analysis results enables:
-> - Targeted generation of format-compliant seeds
-> - Optimized harness logic to avoid known issues
-> - Improved effectiveness of generated harnesses and seeds
-
----
-
-### Step 6: Harness Verification and Secondary Collection
-
-This step rigorously verifies generated harnesses to ensure their quality and effectiveness.
-
-#### Verification Objectives
-
-1. **Coverage Verification**: Confirm harnesses can cover target code lines
-2. **Validity Verification**: Detect and filter harnesses with serious defects
-3. **Stability Verification**: Avoid harnesses that prevent normal fuzzing execution
-
-#### Execute Verification
-
-```bash
-cd coverageAnalysis
-
-# Execute short-term fuzzing verification with 16 parallel processes
-./run_short_fuzzing.sh -p 16
-```
-
-> [!TIP]
-> Recommended to run in a tmux session, verification may take considerable time:
-> ```bash
-> tmux new -s proteus-verify
-> ./run_short_fuzzing.sh -p 16
-> ```
-
-**Verification Process**:
-- Execute short-term fuzzing for each harness (typically a few minutes)
-- Detect compilation errors, runtime errors (ASan/UBSan)
-- Verify coverage meets expectations
-- Automatically filter invalid harnesses
-
----
-
-### Step 7: Seed and Harness Collection
-
-Collect verified high-value seeds and harnesses, preparing for a new round of fuzzing.
-
-#### 7.1 Collect Seeds
-
-```bash
-cd coverageAnalysis
-
-# Collect generated high-value seeds
-python collect_seeds.py
-
-# Collect and fix seeds (auto-fix format issues)
-python collect_and_fix_seeds.py -y
-```
-
-#### 7.2 Collect Harnesses
-
-```bash
-# Move high-value harnesses to fuzz_driver directory
-python move_drivers.py
-# Harnesses will be copied to: database/pugixml/latest/out/fuzz_driver/
-```
-
-#### 7.3 Generate Hybrid Corpus
-
-```bash
-# Collect and mix seeds:
-# - Newly generated high-value seeds
-# - Trimmed corpus from first round of fuzzing
-python collect_both.py -y
-```
-
-**Output**: Initial corpus for new round of fuzzing
-- Example path: `database/pugixml/seed_both/`
-
----
-
-### Step 8: Execute New Round of Fuzzing
-
-Execute a new round of fuzzing using optimized harnesses and seeds.
-
-#### 8.1 Compile Harnesses
-
-```bash
-cd database/pugixml/latest/out/fuzz_driver
-
-# Merge all harnesses into single harness
-./synthesize_into_one
-
-# Build all harness versions
-./build_aflpp_synthesized_driver.sh && \
-./build_gcov_synthesized_driver.sh && \
-./build_cov_synthesized_driver.sh
-```
-
-#### 8.2 Configure Fuzzing
-
-Edit `database/utils/fuzz.toml` to configure new round of fuzzing parameters:
+Configure the generation TOML:
 
 ```toml
-# Input seed directory (use hybrid corpus)
-in_path = "/root/cov_fuzz/database/pugixml/seed_both"
-
-# Output directory (must differ from previous fuzzing path)
-out_base_path = "/root/cov_fuzz/database/pugixml/latest/fuzz_both"
+[seed_generation]
+seed_mode = "binary"
+binary_mode = "kaitai"
+kaitai_compiler = "auto"
+kaitai_max_refinements = 4
+entry_driver_path = "/absolute/path/to/entry_driver.c"
+example_seed_path = "/absolute/path/to/valid-example.bin"
 ```
 
-#### 8.3 Rename Old Directory
+`auto` finds `ksc` or `kaitai-struct-compiler`; an absolute compiler path can also be used. `seed_mode="binary"` forces binary handling even when the sample is valid UTF-8. `binary_mode="hex"` selects direct hexadecimal generation.
 
-```bash
-# Rename previous coverage directory to avoid conflicts
-cd database/utils
-mv pugixml pugixml_raw
-```
+The workflow infers a KSY, refines it with compiler feedback, parses the original sample, adjusts the schema for diagnostic constraints, compiles it, generates field values, serializes the payload, validates parsing, and prepends entry selector bytes. Outputs include the seed and its `.ksy`.
 
-#### 8.4 Start Fuzzing
+The serializer supports fixed-endian integers, fixed-size or field-sized bytes and strings, nested types, `repeat: expr`, and simple expressions. Every `seq` field requires an explicit `id`, including `contents` constants. Features such as `if`, `process`, `enum`, and `valid` require serializer extensions. Generated seeds are installed after parsing and target coverage validation.
 
-```bash
-cd database/utils
+## 10. Outputs and Progress
 
-# Start AFL++ fuzzing (4 parallel instances, 24 hours), can set to other durations like 12 hours
-./fuzz.py -p pugixml -v latest -fi promefuzz
-```
+`adaptive_config.json` sets artifact locations: `seed_queue_dir` stores accepted seeds, `harness_output_dir` stores accepted drivers, and `diagnosis_json` stores the diagnosis. A run can be organized under `runs/<library>/`, with individual paths assigned through these fields.
 
-**Monitor Fuzzing**:
-```bash
-# Connect to tmux session to view progress
-tmux a -t fuzz-aflpp
-```
+For example, setting `seed_queue_dir` to `/data/cjson/corpus` installs accepted seeds there. The adaptive workflow creates artifact directories as needed.
 
-**Output Directories**:
-- `database/pugixml/latest/fuzz_both/out_promefuzz_24_0/`
-- `database/pugixml/latest/fuzz_both/out_promefuzz_24_1/`
-- `database/pugixml/latest/fuzz_both/out_promefuzz_24_2/`
-- `database/pugixml/latest/fuzz_both/out_promefuzz_24_3/`
+| Artifact | Purpose |
+| --- | --- |
+| `diagnosis.json` | The seed / harness / continue decision and its evidence |
+| `journal.jsonl` | Round outcomes, failure reasons, and artifact paths |
+| `generation/` | Candidate drivers, seeds, and generation details |
+| `corpus/` or `seed_queue_dir` | Accepted seed installation directory |
+| `accepted_drivers/` or `harness_output_dir` | Accepted drivers and `.checks.json` records |
+| `active_driver.c` / `.cpp` | Active driver source used by the build step |
+| `coverage.info` | Coverage replay report |
+| `afl-out/default/queue/` | AFL++ queue under the configured output directory; per-round layouts may use `rounds/<round>/afl-out/` |
+| `fuzzer_stats` | AFL++ statistics, including `execs_done`, `corpus_count`, and `last_find` |
 
----
+Use the `generated` and `installed` paths in controller output to locate candidates and accepted files. Check the journal, `.checks.json`, and the next AFL++ queue for validation results, imported inputs, and coverage changes.
 
-### Step 9: Collect Coverage Reports
+`No new instrumentation output` means that the initial input adds no new coverage. For redirected or non-TTY AFL++ runs, monitor execution counters in `fuzzer_stats` to track progress.
 
-After fuzzing completes, collect and analyze coverage data.
+## 11. Citation and Attribution
 
-#### Using LLVM Coverage
+When using or citing this project, cite the corresponding paper and retain upstream and third-party attribution:
 
-```bash
-cd database/utils
-
-# Collect LLVM coverage (recommended)
-./cov.py -p pugixml -v latest -fi promefuzz --pool-size=16
-```
-
-#### Using GCov
-
-```bash
-# Or use GCov to collect coverage
-./gcov.py -p pugixml -v latest -fi promefuzz --pool-size=16
-```
-
-**Output Directory**: `database/utils/pugixml/latest/`
-
-**Output Files**:
-- `cov-*.json` / `gcov-*.json`: Detailed line and branch coverage
-
----
-
-### Step 10: Collect and Analyze Crash Reports
-
-Collect crashes discovered during fuzzing and perform intelligent analysis.
-
-#### 10.1 Collect Crashes
-
-```bash
-cd database/utils
-
-# Collect all crashes
-./crash.py -p pugixml -v latest -fi promefuzz
-```
-
-**Output Directory**: `database/pugixml/latest/crashes/`
-
-**Output Files**:
-- `*.input`: Input files that triggered crashes
-- `*.log`: ASan/UBSan stack traces and error information
-
-#### 10.2 Analyze Crashes
-
-Use PromeFuzz's crash analyzer to intelligently classify crashes:
-
-```bash
-cd ../..
-
-# Analyze all crash logs
-./PromeFuzz.py -F database/pugixml/latest/lib.toml \
-    analyze database/pugixml/latest/crashes/*.log \
-    -O database/pugixml/latest/reports_both
-```
-
-**Output Directory**: `database/pugixml/latest/reports_both/`
-
-**Report Naming Convention**:
-- `TP-{crash_type}@{location}.md`: True Positive - Potential real vulnerability
-- `FP-{crash_type}@{location}.md`: False Positive - Caused by API misuse
-- `UN-{crash_type}@{location}.md`: Unclassified - Requires further analysis
-
----
-
-## 📚 Related Documentation
-
-- **[PromeFuzz.md](./PromeFuzz.md)**: Detailed PromeFuzz framework usage guide
-- **[coverageAnalysis/README.md](./coverageAnalysis/README.md)**: Coverage analysis toolchain documentation
-- **[blockers/README.md](./blockers/README.md)**: Blockers analysis system documentation
-- **[database/utils/README.md](./database/utils/README.md)**: Utility tools usage instructions
-
----
-
-<div align="center">
-
-**[⬆ Back to Top](#proteusfuzz)**
-
-</div>
+- **Project paper:** [IEEE Xplore - Document 11677698](https://ieeexplore.ieee.org/abstract/document/11677698). Use the page's citation export for the authors, title, venue, year, and DOI.
+- **Base framework:** [PromeFuzz](https://github.com/pvz122/PromeFuzz). Several modules, script names, and experiment utilities originate from this framework.
+- Third-party license notices are included in the corresponding source files.

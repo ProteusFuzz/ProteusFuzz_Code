@@ -125,8 +125,8 @@ def _bfs_worker(func_usr: str):
     # Return USR chain directly; formatting handled by main process
     return (func_usr, chains)
 
-def build_chains_for_func(reverse_graph, file_lookup, func_usr, api_usrs, 
-                          allowed_files, depth, max_cnt):
+def build_chains_for_func(reverse_graph, file_lookup, func_usr, api_usrs,
+                          allowed_files, limit_depth, limit_count):
     """
     Build call chains for a single function.
     Wrapper for bfs_build_call_chains with simpler interface.
@@ -137,6 +137,6 @@ def build_chains_for_func(reverse_graph, file_lookup, func_usr, api_usrs,
         func_usr, 
         api_usrs, 
         allowed_files, 
-        depth, 
-        max_cnt
+        limit_depth,
+        limit_count
     )

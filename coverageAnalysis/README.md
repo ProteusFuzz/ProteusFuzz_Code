@@ -2,6 +2,137 @@
 
 CoverageAnalysis is one of the core components of the ProteusFuzz project, an automated coverage-guided fuzzing toolchain based on coverage feedback. It analyzes existing fuzzing coverage data and leverages LLMs to generate new fuzzing drivers and test seeds for incremental exploration of uncovered code paths.
 
+## Added adaptive workflows
+
+Use Python 3.12 or newer as required by the repository's `pyproject.toml`.
+`run_adaptive.sh` selects the repository's `.venv` environment and places it on
+`PATH` for pipeline and generator subprocesses. To run the coverage pipeline
+separately, activate that environment first (`source ../.venv/bin/activate`).
+Copy `config.template.toml` to `config.toml` and replace its example paths with
+the target project's paths. The adaptive JSON config below is separate from
+that existing coverage-analysis TOML config.
+
+The paper-aligned entry point is `adaptive_controller.py`. It owns one fuzzing
+process and a single remaining wall-time budget, refreshes LCOV coverage during
+fuzzing, and reacts to a sustained plateau. Each cycle stops its fuzzing process,
+runs the dominator selector, checks the selected API path against a runtime
+trace, and sends the target, active harness, trace, and static knowledge to a
+diagnostic LLM. A data constraint invokes seed generation; a missing state
+invokes harness generation after an MDG path lookup; an inconclusive diagnosis
+continues fuzzing. Exactly one target and one remediation are processed per
+cycle. The generated artifact must pass the configured validation command
+before it is copied into the next corpus or driver directory. The controller
+then starts fuzzing again with the remaining time.
+
+Library integration is configured through commands in the adaptive JSON:
+
+| Command | Responsibility |
+| --- | --- |
+| `prepare_fuzz_command` | Build the fuzz target from the active harness. |
+| `fuzz_command` | Run the fuzzing process in the foreground. |
+| `coverage_refresh_command` | Replay the corpus and write LCOV coverage. |
+| `pipeline_command` | Select a target and prepare its knowledge input. |
+| `trace_command` | Write runtime API calls and observed evidence. |
+| `seed_validate_command` / `harness_validate_command` | Validate the candidate against the selected target. |
+
+The caller supplies these commands for the target library. See the
+[root README](../README.md#6-configure-coverage-analysis-and-generation) for configuration and
+[root README](../README.md#7-run-adaptive-fuzzing) for controller invocation.
+
+Copy `adaptive_config.example.json` to a project-specific JSON config and fill
+in the absolute paths and shell commands. Do not put API keys in this file.
+Set `PROTEUS_LLM_API_KEY` in the process environment; optionally override
+`PROTEUS_LLM_API_URL`, `PROTEUS_DIAGNOSTIC_MODEL`, or `PROTEUS_LLM_MODEL`.
+
+```bash
+./run_adaptive.sh campaign --config /path/to/adaptive_config.json
+# For a short integration run, stop after one plateau:
+./run_adaptive.sh campaign --config /path/to/adaptive_config.json --once
+# Diagnose and remediate one already collected plateau:
+./run_adaptive.sh resolve --config /path/to/adaptive_config.json
+```
+
+Before starting an experiment, run a read-only preflight with the same account
+and environment that will run the campaign:
+
+```bash
+./run_adaptive.sh campaign --config /path/to/adaptive_config.json --check-only
+```
+
+The controller also runs this check automatically at startup. It checks static
+inputs, generator TOML and its input files, working directories, and writable
+output paths. Optional `static_knowledge_json` and `metadata_dependency_graph`
+may be omitted or set to null; configured paths must contain valid JSON objects.
+Pipeline/trace/coverage outputs may be absent when a producer command is
+configured, but must exist and be valid immediately after that stage. A missing
+or malformed remediation input after a plateau is recorded as `input_failed`;
+the campaign keeps the existing harness and proceeds to its next fuzzing cycle.
+`--once` still stops after the first resolution, including a failed resolution.
+Missing coverage during polling fails immediately and cleans up the owned
+fuzzing process, rather than waiting on a report that was never produced.
+These checks do not execute project commands or inspect arbitrary dependencies
+inside shell scripts; those commands still report their own build/runtime errors.
+
+The project trace command must write JSON containing observed `called_apis`,
+`states`, and relevant execution/variable evidence; `target_reachable` may be
+set to `false` when the target is outside the active harness's path. The MDG
+JSON uses `nodes` keyed by state ID (each with `producer_api`) and `edges`
+containing `from`/`to` state IDs. `__entry__` is the initial state. Missing
+trace/MDG evidence causes a clear failure instead of inventing a harness path.
+The seed and harness validation commands must compile/run the artifact and
+check the selected line's coverage. A harness campaign requires
+`prepare_fuzz_command` to rebuild the target after the accepted driver replaces
+`active_harness`; the previous driver is backed up beside it. The fuzzing command must remain in the process
+group started by this controller (use `exec` in a shell command) so it can be
+stopped at a plateau.
+
+The paper does not publish the exact plateau thresholds, experiment configs,
+runtime traces, or MDG files used for Table V. This implementation follows the
+published control flow; it does not claim numerical reproduction of Table V.
+
+#### 1. Adaptive triggering
+
+`adaptive_trigger.py` and the optional `database/utils/fuzz.py --adaptive-*`
+flags are lower-level one-shot monitors. Use the controller above for the
+iterative Algorithm 1 workflow.
+
+#### 2. Kaitai binary seed workflow
+
+Set `[seed_generation].binary_mode = "kaitai"` in `config.toml`. Binary examples
+that are valid UTF-8 can be forced with `seed_mode = "binary"`. The workflow
+uses `KaitaiSeedGenerator`: the LLM proposes a KSY, `ksc` compiles it,
+compiler errors are fed back for up to four refinements, and the LLM supplies
+field values. A deterministic serializer builds the payload, which the
+generated Kaitai Python parser must consume fully. The existing selector
+bytes are prepended afterward. The seed and its `.ksy` are saved together.
+Install the Kaitai Struct compiler (`ksc` or `kaitai-struct-compiler`), the
+`kaitaistruct` Python runtime, and PyYAML. The default `kaitai_compiler =
+"auto"` finds either executable; set an absolute path if needed.
+The serializer supports fixed endian integers, fixed/content bytes, sized
+strings, nested types, and `repeat: expr`. Unsupported KSY features fail
+explicitly. When the diagnostic agent passes seed constraints, the LLM first
+modifies the compiled KSY for those constraints and compiles it again before
+field serialization. Set `binary_mode = "hex"` to retain the old direct hex workflow.
+
+#### 3. Dominator target selection
+
+Run `./run_pipeline.sh --target-selection dominator` or set
+`[target_selection].mode = "dominator"` in `config.toml`. After API chains are
+built, the pipeline considers only uncovered functions with an API path,
+constructs a structured intraprocedural C/C++ CFG with tree-sitter, computes
+dominators, and emits exactly one uncovered line with the most dominated
+uncovered CFG nodes. The selected line and impact score appear in
+`api_chains_final_depth_n.json`. Functions containing switch, goto, try, or
+other unmodeled control flow are skipped; an error is raised if no defensible
+target exists. The default is now `dominator`; `batch` preserves the legacy mode.
+Install `tree-sitter`, `tree-sitter-c`, and `tree-sitter-cpp` from the project
+requirements.
+
+Run the focused tests from the repository root with
+`python3 -m unittest discover -s coverageAnalysis/tests -p 'test_*.py'`.
+The Kaitai CLI integration test uses a real compiler when `ksc` or
+`kaitai-struct-compiler` is on `PATH`, or when `KAITAI_COMPILER` points to it.
+
 ## Prerequisites
 
 ### System Dependencies
@@ -18,10 +149,9 @@ CoverageAnalysis is one of the core components of the ProteusFuzz project, an au
 ### Python Dependencies
 
 ```bash
-# Python 3.10-3.11 requires additional toml package
-pip install toml
-
-# Python 3.12+ uses built-in tomllib, no extra installation needed
+# Install the Python packages, including libclang bindings, Kaitai runtime,
+# PyYAML and tree-sitter grammars, from the project root.
+pip install -r requirements.txt
 ```
 
 ### Hardware Requirements

@@ -28,7 +28,7 @@ echo "✅ Step 2 [get_functions.py] completed successfully."
 
 # 3–5 chains per target function is most efficient; avoid exceeding 8 in extreme cases
 print_step "3" "Trace API call chains for uncovered functions..."
-python3 api_chains_main.py --max-chains-per-func 5
+python3 api_chains_main.py --max-chains-per-func 5 "$@"
 echo "✅ Step 3 [api_chains_final_depth_n.py] completed successfully."
 
 print_step "4" "Merge function blocks, source code, and call chain data..."

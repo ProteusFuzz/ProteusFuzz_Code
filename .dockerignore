@@ -1,0 +1,16 @@
+.git
+.venv
+**/__pycache__
+**/*.pyc
+build
+work
+runs
+logs
+.env
+.env.*
+config.toml
+coverageAnalysis/config.toml
+**/*.bak
+**/*.bak[0-9]*
+database/*/latest
+database/*/build_*

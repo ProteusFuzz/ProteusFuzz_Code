@@ -10,6 +10,7 @@ from abc import ABC, abstractmethod
 from loguru import logger
 from pathlib import Path
 import click
+import shlex
 
 
 class BaseFuzzer(ABC):
@@ -101,14 +102,14 @@ class AFLPPFuzzer(BaseFuzzer):
             fuzz_config = self.fuzz_config[project_name][version][fuzz_id]
         except:
             logger.error(f"{project_name}.{version}.{fuzz_id} not in fuzz config")
-            return
+            return []
 
         window = self._create_window(f"{project_name}:{version}:{fuzz_id}")
         path_base = Path(fuzz_config["out_base_path"])
         start_idx = self._check_outdir(path_base, fuzz_id, timeout)
         if start_idx == -1:
             print("Already fuzzed for 10 times")
-            return
+            return []
         logger.info(
             f"Fuzzing results will be saved to {path_base}/out_{fuzz_id}_{timeout}_{start_idx}~{start_idx + 3}"
         )
@@ -116,9 +117,10 @@ class AFLPPFuzzer(BaseFuzzer):
         in_path = Path(fuzz_config["in_path"])
         driver_path = Path(fuzz_config["bin"])
 
+        stats_paths = []
         for i in range(4):
             if start_idx + i >= 10:
-                return
+                break
             work_path = path_base / f"out_{fuzz_id}_{timeout}_{start_idx + i}"
             work_path.mkdir(parents=True, exist_ok=True)
             out_path = work_path / "out"
@@ -135,6 +137,8 @@ class AFLPPFuzzer(BaseFuzzer):
             # To deal with dummy_file, we run fuzz in the workdir
             window.panes[i].send_keys(f"cd {work_path}")
             window.panes[i].send_keys(cmd)
+            stats_paths.append((out_path / "default" / "fuzzer_stats").resolve())
+        return stats_paths
 
 
 @click.command(help="Run fuzzing")
@@ -158,14 +162,46 @@ class AFLPPFuzzer(BaseFuzzer):
     required=True,
     help="The identification name of the fuzz target, e.g., promefuzz",
 )
+@click.option("--timeout-hours", type=float, default=24, show_default=True)
+@click.option("--adaptive-plateau-minutes", type=float,
+              help="Start a coverage plateau monitor in a separate tmux window")
+@click.option("--adaptive-remediation-command",
+              help="Command to run once when the plateau is detected")
+@click.option("--adaptive-min-runtime-minutes", type=float, default=0)
+@click.option("--adaptive-poll-seconds", type=float, default=60)
 def fuzz(
     config: Path,
     project: str,
     version: str,
     fuzz_id: str,
+    timeout_hours: float,
+    adaptive_plateau_minutes: float,
+    adaptive_remediation_command: str,
+    adaptive_min_runtime_minutes: float,
+    adaptive_poll_seconds: float,
 ):
+    if timeout_hours <= 0:
+        raise click.BadParameter("must be positive", param_hint="--timeout-hours")
+    if (adaptive_plateau_minutes is None) != (adaptive_remediation_command is None):
+        raise click.UsageError("Set both --adaptive-plateau-minutes and --adaptive-remediation-command")
+    if adaptive_plateau_minutes is not None and adaptive_plateau_minutes <= 0:
+        raise click.BadParameter("must be positive", param_hint="--adaptive-plateau-minutes")
+    if adaptive_min_runtime_minutes < 0 or adaptive_poll_seconds <= 0:
+        raise click.UsageError("Adaptive minimum runtime must be nonnegative and poll interval positive")
+    timeout_hours = int(timeout_hours) if timeout_hours.is_integer() else timeout_hours
     fuzzer = AFLPPFuzzer.from_config(config)
-    fuzzer.fuzz(project, version, fuzz_id)
+    stats_paths = fuzzer.fuzz(project, version, fuzz_id, timeout=timeout_hours)
+    if adaptive_plateau_minutes and stats_paths:
+        monitor = Path(__file__).resolve().parents[2] / "coverageAnalysis" / "adaptive_trigger.py"
+        args = ["python3", str(monitor), "--afl-stats", *map(str, stats_paths),
+                "--plateau-minutes", str(adaptive_plateau_minutes),
+                "--min-runtime-minutes", str(adaptive_min_runtime_minutes),
+                "--poll-seconds", str(adaptive_poll_seconds),
+                "--max-hours", str(timeout_hours),
+                "--remediation-command", adaptive_remediation_command,
+                "--state-file", str(stats_paths[0].parents[2] / "adaptive_state.json")]
+        monitor_window = fuzzer.session.new_window(f"adaptive:{project}:{version}:{fuzz_id}")
+        monitor_window.panes[0].send_keys(shlex.join(args))
     logger.success("Fuzzing started, run `tmux a -t fuzz-aflpp` to see the progress")
 
 

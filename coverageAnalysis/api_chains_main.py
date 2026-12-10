@@ -23,6 +23,7 @@ from chains import (
     match_api_to_usr,
     process_uncovered_functions
 )
+from target_selector import select_highest_impact_line
 
 def main():
     """Main entry point for API call chain analysis"""
@@ -32,6 +33,8 @@ def main():
                         help="Only output chains of specific depth")
     parser.add_argument("--max-chains-per-func", type=int, default=None,
                         help="Maximum chains per function")
+    parser.add_argument("--target-selection", choices=("batch", "dominator"), default=None,
+                        help="Batch all uncovered functions or select one CFG-dominator target")
     parser.add_argument("--jobs", type=int, default=get_default_jobs(),
                         help="Number of parallel processes (AST & BFS). Default = half of CPU cores; min=1")
     args = parser.parse_args()
@@ -88,6 +91,19 @@ def main():
             call_site_metadata
         )
 
+        selection_mode = args.target_selection or config.get("target_selection", {}).get("mode", "dominator")
+        selected_target = None
+        if selection_mode == "dominator":
+            result_index, line, impact = select_highest_impact_line(results)
+            selected = results[result_index]
+            selected["uncovered_lines"] = [str(line)]
+            selected["target_line"] = line
+            selected["dominated_uncovered_nodes"] = impact
+            selected_target = {"file": selected["file"], "function": selected["function"],
+                               "line": line, "dominated_uncovered_nodes": impact}
+            results = [selected]
+            logger.info(f"Selected CFG dominator target: {selected_target}")
+
         # Calculate total chain count
         total_chain_count = sum(r.get("chain_count", 0) for r in results)
         logger.info(f"[summary] total chains: {total_chain_count}")
@@ -114,6 +130,8 @@ def main():
             "call_chains": results,
             "total_chain_count": total_chain_count
         }
+        if selected_target:
+            output["selected_target"] = selected_target
 
         # Save results
         with open(paths["output"], 'w', encoding='utf-8') as f:

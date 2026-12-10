@@ -6,6 +6,11 @@
 # Main output directory for scripts
 output_dir = "/root/cov_fuzz/coverageAnalysis/pugixml"
 
+[target_selection]
+# Algorithm 1 selects one high-impact uncovered line per remediation round.
+# Set "batch" only to run the legacy offline workflow.
+mode = "dominator"
+
 # ----------------------------------------------------------
 # Input file paths (Inputs)
 # ----------------------------------------------------------
@@ -102,6 +107,14 @@ skip_dirs = ["uncertain_execution_timeout", "uncertain_json_extraction_failed", 
 # Seed generation config (Seed Generation)
 # ----------------------------------------------------------
 [seed_generation]
+# Force "binary" for binary formats that also happen to be valid UTF-8.
+seed_mode = "auto"
+# For binary examples use "kaitai" to infer/refine a KSY, compile it,
+# serialize field values, and validate the result with the generated parser.
+# "hex" preserves the original direct LLM hex generation.
+binary_mode = "kaitai"
+kaitai_compiler = "auto"
+kaitai_max_refinements = 4
 # Entry driver path - main entry point for dispatching to different test drivers
 entry_driver_path = "/root/cov_fuzz/database/pugixml/latest/out/fuzz_driver/synthesized/entry.cpp"
 

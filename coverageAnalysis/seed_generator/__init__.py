@@ -16,6 +16,7 @@ from .seed_reader import (
 )
 
 from .llm_client import SeedLLMClient
+from .kaitai import KaitaiSeedGenerator, KaitaiError
 
 __version__ = "1.0.0"
 __all__ = [
@@ -27,4 +28,6 @@ __all__ = [
     "SeedMode",
     # LLM Client
     "SeedLLMClient",
+    "KaitaiSeedGenerator",
+    "KaitaiError",
 ]

@@ -24,6 +24,7 @@ except ImportError:
 from seed_generator.config import load_toml_config, get_seed_generation_config
 from seed_generator.seed_reader import read_example_seed
 from seed_generator.llm_client import SeedLLMClient
+from seed_generator.kaitai import KaitaiSeedGenerator, KaitaiError
 from seed_generator.entry_driver_selector import (
     parse_entry_driver,
     resolve_driver_case,
@@ -124,14 +125,25 @@ def main():
     else:
         print(f"[OK] Built {len(filtered_called_apis)} chain function/API info entries (in chain order)")
 
-    # 6. Parse entry driver selector info
+    # 6. Parse entry driver selector info.  Adaptive cJSON uses a single
+    # LLVMFuzzerTestOneInput entry, so selector bytes are not applicable.
+    selector_info = None
+    single_entry_driver = False
     print(f"\n[INFO] Parsing entry driver selector info...")
     try:
         selector_info = parse_entry_driver(entry_driver_path)
         print(f"[OK] Parse successful: {selector_info.describe()} (source: {entry_driver_path})")
     except Exception as e:
-        print(f"ERROR: Cannot parse entry driver to generate selector bytes: {e}")
-        sys.exit(1)
+        try:
+            entry_source = open(entry_driver_path, "r", encoding="utf-8", errors="ignore").read()
+        except OSError:
+            entry_source = ""
+        if "LLVMFuzzerTestOneInput" in entry_source:
+            single_entry_driver = True
+            print(f"[OK] Single-entry harness detected; selector bytes disabled ({e})")
+        else:
+            print(f"ERROR: Cannot parse entry driver to generate selector bytes: {e}")
+            sys.exit(1)
 
     # 7. Read example seed (smart text/binary)
     print(f"\n[INFO] Reading example seed...")
@@ -147,6 +159,14 @@ def main():
             print(f"WARNING: Could not read seed example file '{example_seed_path}', will not provide example to LLM.")
     else:
         print(f"WARNING: Config does not specify example_seed_path, will not provide example to LLM.")
+    configured_seed_mode = config.get("seed_generation", {}).get("seed_mode", "auto")
+    if configured_seed_mode not in ("auto", "text", "binary"):
+        print(f"ERROR: Invalid seed_generation.seed_mode: {configured_seed_mode}", file=sys.stderr)
+        sys.exit(1)
+    if configured_seed_mode == "binary":
+        seed_mode = "binary"
+    elif configured_seed_mode == "text":
+        seed_mode = "text"
 
     # 8. Collect candidate driver code (up to 5)
     print(f"\n[INFO] Collecting candidate driver code (max 5)...")
@@ -155,20 +175,25 @@ def main():
 
     if filtered_called_apis:
         first_chain_func = filtered_called_apis[0]
-        driver_paths = first_chain_func.get("matched_fuzz_drivers", [])
+        driver_paths = list(first_chain_func.get("matched_fuzz_drivers", []))
+        if not driver_paths and single_entry_driver and os.path.isfile(entry_driver_path):
+            # The adaptive active_driver.c is itself the only reference driver.
+            driver_paths = [entry_driver_path]
         for path in driver_paths:
             if len(driver_candidates) >= 5:
                 break
             code = read_single_driver_code(path)
             if not code:
                 continue
-            case_index = resolve_driver_case(path, selector_info)
+            case_index = resolve_driver_case(path, selector_info) if selector_info is not None else None
             driver_id = None
             id_match = re.search(r"LLVMFuzzerTestOneInput_(\d+)", code)
             if id_match:
                 driver_id = int(id_match.group(1))
             elif case_index is not None:
                 driver_id = selector_info.case_to_function_id.get(case_index)
+            elif single_entry_driver:
+                driver_id = 0
             else:
                 fname_match = re.search(r"(\d+)", os.path.basename(path))
                 if fname_match:
@@ -196,12 +221,32 @@ def main():
     # 9. Call LLM to generate seed
     print(f"\n[INFO] Starting LLM call to generate test seed (mode: {seed_mode})...")
     client = SeedLLMClient()
-    llm_result = client.generate_seed(
-        location_function, filtered_called_apis,
-        driver_candidates,
-        example_seed_content, seed_mode,
-        used_chain_index=chain_index, call_chain_str=selected_chain_str
-    )
+    binary_workflow = config.get("seed_generation", {}).get("binary_mode", "kaitai")
+    if seed_mode == "binary" and binary_workflow == "kaitai":
+        seed_config = config.get("seed_generation", {})
+        if not example_seed_path or not os.path.isfile(example_seed_path):
+            print("ERROR: Kaitai workflow requires an existing binary example_seed_path", file=sys.stderr)
+            sys.exit(1)
+        if os.path.getsize(example_seed_path) > 65536:
+            print("ERROR: Binary example exceeds 64 KiB; select a smaller example", file=sys.stderr)
+            sys.exit(1)
+        with open(example_seed_path, "rb") as example_file:
+            example_seed_content = example_file.read().hex()
+        try:
+            llm_result = KaitaiSeedGenerator(
+                client, compiler=seed_config.get("kaitai_compiler", "auto"),
+                max_refinements=int(seed_config.get("kaitai_max_refinements", 4))
+            ).generate(example_seed_content, location_function, driver_candidates)
+        except KaitaiError as exc:
+            print(f"ERROR: Kaitai seed generation failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        llm_result = client.generate_seed(
+            location_function, filtered_called_apis,
+            driver_candidates,
+            example_seed_content, seed_mode,
+            used_chain_index=chain_index, call_chain_str=selected_chain_str
+        )
 
     # 10. Save generated seed file
     if not llm_result:
@@ -213,21 +258,28 @@ def main():
     target_func_safe = "".join(c if c.isalnum() else '_' for c in target_func)
     seed_filename = f"block{block_idx}_{target_func_safe}_{example_driver_name}_chain{chain_index}"
 
-    # Assemble selector + core payload
-    target_driver_id = llm_result.get("target_driver_id")
-    try:
-        target_driver_id_int = int(target_driver_id)
-    except Exception:
-        print(f"\nERROR: LLM did not return valid target_driver_id: {target_driver_id}")
-        sys.exit(1)
+    # Assemble selector + core payload.  A single-entry harness consumes the
+    # raw fuzz input directly and must not receive synthetic selector bytes.
+    if single_entry_driver:
+        target_driver_id_int = None
+        case_index = None
+        selector_bytes = b""
+        selector_hex = ""
+    else:
+        target_driver_id = llm_result.get("target_driver_id")
+        try:
+            target_driver_id_int = int(target_driver_id)
+        except Exception:
+            print(f"\nERROR: LLM did not return valid target_driver_id: {target_driver_id}")
+            sys.exit(1)
 
-    case_index = selector_info.function_id_to_case.get(target_driver_id_int)
-    if case_index is None:
-        print(f"\nERROR: Cannot find driver_id={target_driver_id_int} in entry driver mapping")
-        sys.exit(1)
+        case_index = selector_info.function_id_to_case.get(target_driver_id_int)
+        if case_index is None:
+            print(f"\nERROR: Cannot find driver_id={target_driver_id_int} in entry driver mapping")
+            sys.exit(1)
 
-    selector_bytes = build_selector_bytes(case_index, selector_info)
-    selector_hex = selector_bytes.hex()
+        selector_bytes = build_selector_bytes(case_index, selector_info)
+        selector_hex = selector_bytes.hex()
 
     # Save file based on mode
     if seed_mode == 'text' and "program_input" in llm_result:
@@ -252,13 +304,16 @@ def main():
         }
         print(json.dumps(result_payload, ensure_ascii=False), flush=True)
 
-    elif seed_mode == 'binary' and "generated_seed_hex" in llm_result:
-        seed_hex = llm_result["generated_seed_hex"]
+    elif seed_mode == 'binary' and ("generated_seed_hex" in llm_result or "core_bytes" in llm_result):
+        seed_hex = llm_result.get("generated_seed_hex")
         try:
-            core_bytes = bytes.fromhex(seed_hex)
+            core_bytes = llm_result["core_bytes"] if "core_bytes" in llm_result else bytes.fromhex(seed_hex)
             data = selector_bytes + core_bytes
             with open(seed_filename, "wb") as f:
                 f.write(data)
+            if "ksy" in llm_result:
+                with open(seed_filename + ".ksy", "w", encoding="utf-8") as f:
+                    f.write(llm_result["ksy"])
             abs_path = os.path.abspath(seed_filename)
             print(f"\n[OK] Fuzzing SEED (binary) saved to: {abs_path}", flush=True)
             print(f"   Target driver: LLVMFuzzerTestOneInput_{target_driver_id_int}, case={case_index}, selector=0x{selector_hex}")
@@ -273,6 +328,8 @@ def main():
                 "case_index": case_index,
                 "selector_hex": selector_hex
             }
+            if "ksy" in llm_result:
+                result_payload["ksy_path"] = os.path.abspath(seed_filename + ".ksy")
             print(json.dumps(result_payload, ensure_ascii=False), flush=True)
         except (ValueError, TypeError) as e:
             print(f"\nERROR: Invalid hex seed format from LLM: {e}")
@@ -287,7 +344,7 @@ def main():
             sys.exit(1)
     else:
         print(f"\nERROR: LLM did not return valid JSON key matching mode '{seed_mode}'.")
-        print(f"   Expected key: {'program_input' if seed_mode == 'text' else 'generated_seed_hex'}")
+        print(f"   Expected key: {'program_input' if seed_mode == 'text' else 'generated_seed_hex/core_bytes'}")
         print(f"   Actual keys: {list(llm_result.keys())}")
         error_payload = {
             "status": "error",

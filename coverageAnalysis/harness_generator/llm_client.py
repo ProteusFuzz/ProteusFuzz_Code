@@ -6,6 +6,7 @@ Encapsulate interaction logic with LLM API
 """
 
 import json
+import os
 import time
 import sys
 import textwrap
@@ -52,13 +53,13 @@ class LLMClient:
         :param model: Model name to use
         :param max_retries: Maximum retry attempts
         """
-        self.api_url = api_url
-        self.api_key = api_key
-        self.model = model
+        self.api_url = api_url or os.environ.get("PROTEUS_LLM_API_URL", "")
+        self.api_key = api_key or os.environ.get("PROTEUS_LLM_API_KEY", "")
+        self.model = model or os.environ.get("PROTEUS_LLM_MODEL", "")
         self.max_retries = max_retries
         self.headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}"
+            "Authorization": f"Bearer {self.api_key}"
         }
 
     def generate_driver(
@@ -380,6 +381,26 @@ Requirements:
 
         Generate the {lang_display} fuzz driver.
         """
+
+        from reason_context import load_reason_trace
+        diagnosis = load_reason_trace("harness")
+        if diagnosis:
+            prompt += ("\nDIAGNOSTIC AGENT HANDOFF: establish the missing state using "
+                       "the MDG-derived API sequence before reaching the target.\n" +
+                       json.dumps({"reason_trace": diagnosis.get("reason_trace"),
+                                   "missing_state": diagnosis.get("missing_state"),
+                                   "call_chain": diagnosis.get("call_chain"),
+                                   "evidence": diagnosis.get("evidence"),
+                                   "required_apis": diagnosis.get("required_apis", []),
+                                   "active_harness": diagnosis.get("active_harness", ""),
+                                   "installation_rejected": diagnosis.get("installation_rejected", "")}, ensure_ascii=False))
+            prompt += ("\nPRESERVE EXISTING CAPABILITIES: Extend the supplied active_harness in place. "
+                       "Keep every existing API path and input interpretation reachable with the same "
+                       "inputs; add the missing target path alongside them. Do not replace the old "
+                       "harness with a target-only driver. The complete result must retain every "
+                       "required_apis entry and every previously covered source line on the existing "
+                       "corpus. Return the complete combined source. If installation_rejected is set, "
+                       "correct that regression while retaining the baseline source paths.")
 
         payload = {
             "model": self.model,

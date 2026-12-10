@@ -1,0 +1,47 @@
+{
+  "checked_at": "2026-12-09T13:49:02.213995+08:00",
+  "counts": {
+    ".py": 174,
+    ".sh": 90,
+    ".toml": 33,
+    ".json": 13
+  },
+  "syntax_or_config_errors": [
+    {
+      "file": "blockers/kill_all.sh",
+      "error": "Unclosed double quote in existing server script; not executed or modified."
+    }
+  ],
+  "root_readme_broken_file_links": [],
+  "literal_key_pattern_matches": [],
+  "scope": "Static checks only; no model requests, fuzz campaigns, Docker build or full runtime retest. One pre-existing legacy cleanup script fails bash -n.",
+  "core_controller_matches_server_snapshot": true,
+  "readme_checked_at": "2026-12-09T14:15:38.470084+08:00",
+  "library_adapter_cleanup": {
+    "checked_at": "2026-12-09T21:26:22.217742+08:00",
+    "removed_paths": [
+      "coverageAnalysis/adapters/",
+      "coverageAnalysis/pugixml_adaptive.py",
+      "coverageAnalysis/tests/test_pugixml_adaptive.py",
+      "examples/server-snapshot/"
+    ],
+    "retained_library_callgraph": true,
+    "preserved_generic_regressions": 4,
+    "python_syntax_files": 173,
+    "python_syntax_errors": [],
+    "removed_module_references_in_remaining_code": [],
+    "readme_missing_file_links": []
+  },
+  "english_readme_update": {
+    "checked_at": "2026-12-10T10:14:08.398673+08:00",
+    "language": "English",
+    "workflow_pdf": "workflow.pdf",
+    "workflow_preview": "img/proteusfuzz-workflow.png",
+    "preview_visually_inspected": true,
+    "local_links_and_contents_anchors": "passed",
+    "shell_example_syntax": "passed",
+    "shell_example_count": 17,
+    "shell_commands_unchanged": true,
+    "json_and_toml_examples_unchanged": true
+  }
+}
